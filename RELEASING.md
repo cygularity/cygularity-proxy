@@ -43,7 +43,7 @@ trailing comment. To update one, resolve the new tag's commit (use the `^{}` lin
 annotated tags) and replace both:
 
 ```bash
-git ls-remote --tags https://github.com/actions/checkout.git | grep 'v4.4.0'
+git ls-remote --tags https://github.com/actions/checkout.git | grep 'v7.0.1'
 ```
 
 `dtolnay/rust-toolchain` is pinned to its `stable` branch commit and passed

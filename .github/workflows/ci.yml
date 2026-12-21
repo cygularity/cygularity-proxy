@@ -20,7 +20,7 @@ jobs:
         os: [ubuntu-latest, macos-latest, windows-latest]
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable branch
         with:
           toolchain: stable  # >= 1.89 (Cargo.toml rust-version)
@@ -31,14 +31,18 @@ jobs:
       # The end-to-end tests drive Unix tools (cat, sh); Windows builds and lints only.
       - if: runner.os != 'Windows'
         run: cargo test --locked
+      # The <1ms evaluation promise is checked against an optimized build.
+      - if: runner.os == 'Linux'
+        name: Policy evaluation is under 1ms (release build)
+        run: cargo test --release --locked --lib policy::tests::evaluation_is_sub_millisecond
       - if: runner.os == 'Windows'
         run: cargo build --locked
 
   packaging:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 22
       - name: Docker image builds from source
