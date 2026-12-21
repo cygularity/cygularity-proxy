@@ -1,0 +1,15 @@
+/target
+**/*.rs.bk
+
+# Secrets & local config — never commit (public repo)
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+cygularity.local.*
+audit*.jsonl
+
+.DS_Store
+.idea/
+.vscode/
