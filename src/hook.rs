@@ -14,10 +14,10 @@ use crate::event::{Protocol, Verdict};
 /// Returns the JSON to print on stdout, or `None` to express no opinion.
 pub fn handle_input(fw: &Firewall, input: &[u8]) -> Option<String> {
     let v: Value = serde_json::from_slice(input).ok()?;
-    if let Some(ev_name) = v.get("hook_event_name").and_then(Value::as_str) {
-        if ev_name != "PreToolUse" {
-            return None;
-        }
+    if let Some(ev_name) = v.get("hook_event_name").and_then(Value::as_str)
+        && ev_name != "PreToolUse"
+    {
+        return None;
     }
     let tool = v.get("tool_name").and_then(Value::as_str)?;
     let input = v.get("tool_input").unwrap_or(&Value::Null);

@@ -13,6 +13,7 @@ pub mod cloud;
 pub mod event;
 pub mod exec;
 pub mod hook;
+pub mod ledger;
 pub mod mcp;
 pub mod policy;
 pub mod rules;
@@ -61,10 +62,10 @@ impl Firewall {
     }
 
     pub fn with_salt(mut self, salt: Option<String>) -> Self {
-        if let Some(s) = &salt {
-            if let Ok(mut g) = self.salt.write() {
-                *g = s.clone();
-            }
+        if let Some(s) = &salt
+            && let Ok(mut g) = self.salt.write()
+        {
+            *g = s.clone();
         }
         self.local_salt = salt;
         self
@@ -114,10 +115,10 @@ impl Firewall {
         if let Ok(mut g) = self.engine.write() {
             *g = Arc::new(engine);
         }
-        if self.local_salt.is_none() {
-            if let Ok(mut g) = self.salt.write() {
-                *g = b.workspace_salt.clone();
-            }
+        if self.local_salt.is_none()
+            && let Ok(mut g) = self.salt.write()
+        {
+            *g = b.workspace_salt.clone();
         }
         if let Ok(mut g) = self.applied.write() {
             *g = Some(b);

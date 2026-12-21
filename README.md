@@ -68,12 +68,43 @@ Example Claude Code hook config (`.claude/settings.json`):
 | `--key` | `CYGULARITY_API_KEY` | Workspace key. Optional; without it the proxy runs fully offline. |
 | `--api-url` | `CYGULARITY_API_URL` | Control-plane URL |
 | `--actor` | `CYGULARITY_ACTOR` | Identity recorded on events (default `$USER`) |
-| `--audit-log` | `CYGULARITY_AUDIT_LOG` | Append sanitized events as JSON lines |
+| `--audit-log` | `CYGULARITY_AUDIT_LOG` | Append sanitized events to a hash-chained JSONL audit log (see below) |
 | `--workspace-salt` | `CYGULARITY_WORKSPACE_SALT` | Override the salt for target hashes (normally comes from the workspace policy) |
 | | `CYGULARITY_POLICY_PUBKEY` | Extra trusted policy-signing keys, `key_id:base64[,...]` (dev / self-hosted) |
 | | `CYGULARITY_CACHE_DIR` | Cache location (default `~/.cache/cygularity`) |
 
 The mode is chosen in this order: `--mode` / `CYGULARITY_MODE` if set, then the workspace mode from the dashboard (only if the plan includes blocking), then `monitor`.
+
+## Audit ledger
+
+`--audit-log <file>` writes each sanitized event as one JSON line carrying `seq`, `prev_hash` and
+`entry_hash`, where
+
+```text
+entry_hash = hex(SHA-256(prev_hash + ":" + canonical_json(entry without entry_hash)))
+```
+
+The first entry has `seq` 1 and `prev_hash` of 64 zeros. Canonical JSON means sorted keys, compact
+separators, UTF-8, integers only and explicit `null`s. The workspace ledger exported from the control
+plane uses the same format.
+
+The log and its `<file>.lock` are `0600`. Parallel `hook`/`exec` processes take turns through the lock,
+so the chain never forks. If the last line is damaged (for example after a crash), the file is moved
+to `<file>.corrupt-<ms>` and a new chain starts. Writing the log never blocks an action.
+
+```bash
+cygularity verify-ledger audit.jsonl                        # exit 0 = valid, 1 = failed, 2 = usage error
+cygularity verify-ledger export.jsonl --from-checkpoint     # export that starts mid-chain (after retention)
+cygularity verify-ledger audit.jsonl --expect-head 42:<hash>   # also detect entries removed from the end
+```
+
+A failure names the first bad line and why (changed field, missing or reordered entry, broken link,
+truncated or malformed line).
+
+**What this proves:** the chain uses no secret. It shows a ledger is self-consistent and catches
+accidental damage and naive edits. It does not prove that nobody rewrote the whole history and
+recomputed every hash; that needs external signed checkpoints, which are not built yet. Entries removed
+from the end are only detected with `--expect-head`, using a head obtained independently of the file.
 
 ## Cloud sync and telemetry
 

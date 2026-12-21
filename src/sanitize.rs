@@ -349,20 +349,20 @@ fn segment_summary(words: &[String], depth: u8) -> Option<String> {
     };
 
     // `sh -c "<script>"`: summarize the inner script instead of leaking it.
-    if SHELLS.contains(&bin.as_str()) && depth < 2 {
-        if let (Some(flag), Some(script)) = (words.get(i + 1), words.get(i + 2)) {
-            if flag == "-c" {
-                return Some(format!(
-                    "{bin} -c: {}",
-                    shell_summary_depth(script, depth + 1)
-                ));
-            }
-        }
+    if SHELLS.contains(&bin.as_str())
+        && depth < 2
+        && let (Some(flag), Some(script)) = (words.get(i + 1), words.get(i + 2))
+        && flag == "-c"
+    {
+        return Some(format!(
+            "{bin} -c: {}",
+            shell_summary_depth(script, depth + 1)
+        ));
     }
-    if MULTI.contains(&bin.as_str()) {
-        if let Some(sub) = words.get(i + 1).filter(|s| SAFE_SUB.is_match(s)) {
-            return Some(format!("{bin} {sub}"));
-        }
+    if MULTI.contains(&bin.as_str())
+        && let Some(sub) = words.get(i + 1).filter(|s| SAFE_SUB.is_match(s))
+    {
+        return Some(format!("{bin} {sub}"));
     }
     Some(bin)
 }

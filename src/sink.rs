@@ -69,10 +69,10 @@ impl EventSink for JsonlFileSink {
         };
         line.push(b'\n');
         let Ok(mut f) = self.file.lock() else { return };
-        if let Some(max) = self.max_bytes {
-            if f.metadata().map(|m| m.len()).unwrap_or(0) >= max {
-                return;
-            }
+        if let Some(max) = self.max_bytes
+            && f.metadata().map(|m| m.len()).unwrap_or(0) >= max
+        {
+            return;
         }
         // One write call per line keeps concurrent appenders from interleaving.
         let _ = f.write_all(&line);

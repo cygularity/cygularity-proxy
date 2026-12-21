@@ -9,8 +9,9 @@ use cygularity::Firewall;
 use cygularity::bundle::TrustedKeys;
 use cygularity::cache::{self, Cache};
 use cygularity::cloud::CloudClient;
+use cygularity::ledger::{self, ChainedJsonlSink, VerifyOptions};
 use cygularity::policy::Mode;
-use cygularity::sink::{JsonlFileSink, StderrSink};
+use cygularity::sink::StderrSink;
 use cygularity::sync::{self, Background, SyncOutcome};
 use cygularity::telemetry;
 
@@ -51,7 +52,8 @@ struct Cli {
     #[arg(long, env = "CYGULARITY_ACTOR", global = true)]
     actor: Option<String>,
 
-    /// Also append sanitized events as JSON lines to this file.
+    /// Also append sanitized events to this hash-chained JSONL audit log
+    /// (check it with `cygularity verify-ledger`).
     #[arg(long, env = "CYGULARITY_AUDIT_LOG", global = true)]
     audit_log: Option<PathBuf>,
 
@@ -89,6 +91,23 @@ enum Cmd {
     },
     /// Show effective mode, policy and cache state.
     Status,
+    /// Check a hash-chained JSONL ledger (an --audit-log file or a cloud export).
+    ///
+    /// Verifies that `seq` is consecutive, each `prev_hash` links to the previous
+    /// entry and every `entry_hash` recomputes. This shows the ledger is
+    /// self-consistent and catches accidental damage and naive edits; it cannot
+    /// prove the whole history was not rewritten with recomputed hashes.
+    /// Exit 0 = valid, 1 = verification failed, 2 = usage error.
+    VerifyLedger {
+        path: PathBuf,
+        /// Allow the first entry to start mid-chain (an export after retention purges).
+        #[arg(long)]
+        from_checkpoint: bool,
+        /// Require the last entry to be <seq>:<entry_hash>, obtained independently
+        /// of the file. Detects entries removed from the end.
+        #[arg(long, value_name = "SEQ:HASH", value_parser = ledger::parse_head)]
+        expect_head: Option<(u64, String)>,
+    },
 }
 
 struct Ctx {
@@ -125,6 +144,14 @@ fn main() {
 }
 
 fn run(cli: Cli) -> Result<i32> {
+    if let Cmd::VerifyLedger {
+        path,
+        from_checkpoint,
+        expect_head,
+    } = &cli.command
+    {
+        return Ok(verify_ledger(path, *from_checkpoint, expect_head.clone()));
+    }
     let actor = cli
         .actor
         .clone()
@@ -140,7 +167,7 @@ fn run(cli: Cli) -> Result<i32> {
 
     let mut fw = Firewall::new(cli.mode, actor).with_salt(cli.workspace_salt.clone());
     if let Some(p) = &cli.audit_log {
-        match JsonlFileSink::open(p, None) {
+        match ChainedJsonlSink::open(p) {
             Ok(s) => fw = fw.with_sink(Box::new(s)),
             Err(e) => eprintln!(
                 "[cygularity] warning: cannot open audit log {}: {e}",
@@ -182,6 +209,7 @@ fn run(cli: Cli) -> Result<i32> {
             status(&fw, &ctx, cli.mode);
             Ok(0)
         }
+        Cmd::VerifyLedger { .. } => Ok(2), // handled above
     }
 }
 
@@ -262,6 +290,32 @@ async fn run_sync(fw: Firewall, ctx: &Ctx, quiet: bool) -> Result<i32> {
     }
     println!("telemetry: uploaded {uploaded} spooled events");
     Ok(0)
+}
+
+fn verify_ledger(
+    path: &std::path::Path,
+    from_checkpoint: bool,
+    expect_head: Option<(u64, String)>,
+) -> i32 {
+    let opts = VerifyOptions {
+        from_checkpoint,
+        expect_head,
+    };
+    match ledger::verify_file(path, &opts) {
+        Ok(r) => {
+            match (&r.start, &r.head) {
+                (Some((s, _)), Some((hs, hh))) => {
+                    println!("ok: {} entries (seq {s}..{hs}), head {hs}:{hh}", r.entries)
+                }
+                _ => println!("ok: ledger is empty"),
+            }
+            0
+        }
+        Err(e) => {
+            eprintln!("ledger verification failed: {e}");
+            1
+        }
+    }
 }
 
 fn fmt_version(v: Option<u64>) -> String {

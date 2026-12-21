@@ -2,7 +2,7 @@
 name = "cygularity-proxy"
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.85"
+rust-version = "1.89"  # std File::lock (audit ledger)
 license = "MIT"
 description = "Cygularity AI Action Firewall: local data-plane proxy for MCP tool calls and CLI agent actions"
 repository = "https://github.com/cygularity/cygularity-proxy"

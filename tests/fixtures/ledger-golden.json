@@ -1,0 +1,88 @@
+[
+  {
+    "name": "genesis proxy entry",
+    "entry": {
+      "ts_ms": 1766275200000,
+      "actor": "dev",
+      "protocol": "exec",
+      "action": "exec",
+      "summary": "git push",
+      "target_hash": "abababababababababababababababababababababababababababababababab",
+      "verdict": "block",
+      "matched_rule": "shell.git_force_push",
+      "mode": "enforce",
+      "seq": 1,
+      "prev_hash": "0000000000000000000000000000000000000000000000000000000000000000"
+    },
+    "canonical": "{\"action\":\"exec\",\"actor\":\"dev\",\"matched_rule\":\"shell.git_force_push\",\"mode\":\"enforce\",\"prev_hash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"protocol\":\"exec\",\"seq\":1,\"summary\":\"git push\",\"target_hash\":\"abababababababababababababababababababababababababababababababab\",\"ts_ms\":1766275200000,\"verdict\":\"block\"}",
+    "entry_hash": "555baee273a99599c5d197fb05207bc8f96e9fa39f7be1b420d6fdfe6815a1f4"
+  },
+  {
+    "name": "second entry, null field, non-ASCII actor",
+    "entry": {
+      "ts_ms": 1766275200000,
+      "actor": "José 漢字 🚀",
+      "protocol": "exec",
+      "action": "exec",
+      "summary": "git push",
+      "target_hash": "abababababababababababababababababababababababababababababababab",
+      "verdict": "allow",
+      "matched_rule": null,
+      "mode": "monitor",
+      "seq": 2,
+      "prev_hash": "555baee273a99599c5d197fb05207bc8f96e9fa39f7be1b420d6fdfe6815a1f4"
+    },
+    "canonical": "{\"action\":\"exec\",\"actor\":\"José 漢字 🚀\",\"matched_rule\":null,\"mode\":\"monitor\",\"prev_hash\":\"555baee273a99599c5d197fb05207bc8f96e9fa39f7be1b420d6fdfe6815a1f4\",\"protocol\":\"exec\",\"seq\":2,\"summary\":\"git push\",\"target_hash\":\"abababababababababababababababababababababababababababababababab\",\"ts_ms\":1766275200000,\"verdict\":\"allow\"}",
+    "entry_hash": "25562b9903b9ea0b3863d1f4452d23808308f9c5b45640e347d4f645cae7eab6"
+  },
+  {
+    "name": "escaping and key order",
+    "entry": {
+      "seq": 3,
+      "prev_hash": "25562b9903b9ea0b3863d1f4452d23808308f9c5b45640e347d4f645cae7eab6",
+      "summary": "q\"b\\c\n\t\r\b\f\u0001\u001f /",
+      "b": 1,
+      "B": 2,
+      "é": 3,
+      "a": -42,
+      "Z": 18446744073709551615,
+      "nested": {
+        "y": [
+          true,
+          false,
+          null,
+          {
+            "k": "v",
+            "a": 0
+          }
+        ],
+        "x": {}
+      },
+      "empty": "",
+      "list": []
+    },
+    "canonical": "{\"B\":2,\"Z\":18446744073709551615,\"a\":-42,\"b\":1,\"empty\":\"\",\"list\":[],\"nested\":{\"x\":{},\"y\":[true,false,null,{\"a\":0,\"k\":\"v\"}]},\"prev_hash\":\"25562b9903b9ea0b3863d1f4452d23808308f9c5b45640e347d4f645cae7eab6\",\"seq\":3,\"summary\":\"q\\\"b\\\\c\\n\\t\\r\\b\\f\\u0001\\u001f /\",\"é\":3}",
+    "entry_hash": "abf900b98a11ed7f4799b5c49257b5c18fa74917f0cc477bd19292ac54532e40"
+  },
+  {
+    "name": "cloud export entry",
+    "entry": {
+      "seq": 7,
+      "prev_hash": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+      "workspace_id": "f30fad12-5277-4b34-88be-e6bfbd5fce62",
+      "proxy_id": "p_123",
+      "ts_ms": 1766275200000,
+      "received_ms": 1766275201234,
+      "actor": "dev",
+      "protocol": "mcp",
+      "action": "postgres_query",
+      "summary": "postgres_query: DROP TABLE users",
+      "target_hash": "cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd",
+      "verdict": "flag",
+      "matched_rule": "sql.drop",
+      "mode": "monitor"
+    },
+    "canonical": "{\"action\":\"postgres_query\",\"actor\":\"dev\",\"matched_rule\":\"sql.drop\",\"mode\":\"monitor\",\"prev_hash\":\"ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff\",\"protocol\":\"mcp\",\"proxy_id\":\"p_123\",\"received_ms\":1766275201234,\"seq\":7,\"summary\":\"postgres_query: DROP TABLE users\",\"target_hash\":\"cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd\",\"ts_ms\":1766275200000,\"verdict\":\"flag\",\"workspace_id\":\"f30fad12-5277-4b34-88be-e6bfbd5fce62\"}",
+    "entry_hash": "6e72b07842d8cf61fb5ed4084214f17374ff5dd3146cb77aace0945a4d10a431"
+  }
+]

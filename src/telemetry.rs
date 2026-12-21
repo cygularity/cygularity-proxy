@@ -27,10 +27,10 @@ pub struct ChannelSink {
 
 impl EventSink for ChannelSink {
     fn emit(&self, ev: &SanitizedEvent) {
-        if self.tx.try_send(ev.clone()).is_err() {
-            if let Some(spool) = &self.overflow {
-                spool.emit(ev);
-            }
+        if self.tx.try_send(ev.clone()).is_err()
+            && let Some(spool) = &self.overflow
+        {
+            spool.emit(ev);
         }
     }
 }

@@ -214,3 +214,103 @@ fn mcp_sigterm_stops_server() {
     std::thread::sleep(std::time::Duration::from_millis(200));
     assert!(!server_running(), "MCP server must not be orphaned");
 }
+
+fn verify_ledger(args: &[&str]) -> Output {
+    Command::new(BIN)
+        .arg("verify-ledger")
+        .args(args)
+        .output()
+        .unwrap()
+}
+
+/// Parallel hook processes (as when an agent runs tool calls concurrently)
+/// must append one unbroken chain, which `verify-ledger` then accepts.
+#[test]
+fn parallel_hooks_build_one_chain_and_verify_ledger_checks_it() {
+    let dir = std::env::temp_dir().join(format!("cyg-ledger-cli-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let log = dir.join("audit.jsonl");
+    let log_s = log.to_str().unwrap().to_string();
+    let input = br#"{"tool_name":"Bash","tool_input":{"command":"git push --force"}}"#;
+    let children: Vec<_> = (0..16)
+        .map(|_| {
+            let mut c = Command::new(BIN)
+                .args(["--audit-log", &log_s, "hook"])
+                .env("CYGULARITY_MODE", "enforce")
+                .env_remove("CYGULARITY_API_KEY")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap();
+            c.stdin.take().unwrap().write_all(input).unwrap();
+            c
+        })
+        .collect();
+    for c in children {
+        let o = c.wait_with_output().unwrap();
+        assert!(o.status.success());
+        assert!(
+            o.stderr.is_empty(),
+            "{}",
+            String::from_utf8_lossy(&o.stderr)
+        );
+    }
+
+    let ok = verify_ledger(&[&log_s]);
+    assert_eq!(
+        ok.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&ok.stderr)
+    );
+    let out = String::from_utf8_lossy(&ok.stdout).to_string();
+    assert!(
+        out.starts_with("ok: 16 entries (seq 1..16), head 16:"),
+        "{out}"
+    );
+    let head = out.trim().rsplit(' ').next().unwrap().to_string();
+    assert_eq!(
+        verify_ledger(&[&log_s, "--expect-head", &head])
+            .status
+            .code(),
+        Some(0)
+    );
+
+    // Tamper: drop the second line.
+    let contents = std::fs::read_to_string(&log).unwrap();
+    let mut ls: Vec<&str> = contents.lines().collect();
+    ls.remove(1);
+    std::fs::write(&log, ls.join("\n") + "\n").unwrap();
+    let bad = verify_ledger(&[&log_s]);
+    assert_eq!(bad.status.code(), Some(1));
+    let err = String::from_utf8_lossy(&bad.stderr);
+    assert!(
+        err.contains("line 2:") && err.contains("missing or out of order"),
+        "{err}"
+    );
+
+    // Removal from the end: only caught with --expect-head.
+    let ls: Vec<&str> = contents.lines().take(15).collect();
+    std::fs::write(&log, ls.join("\n") + "\n").unwrap();
+    assert_eq!(verify_ledger(&[&log_s]).status.code(), Some(0));
+    let bad = verify_ledger(&[&log_s, "--expect-head", &head]);
+    assert_eq!(bad.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&bad.stderr).contains("head mismatch"));
+
+    // Usage errors exit 2.
+    assert_eq!(
+        verify_ledger(&[&log_s, "--expect-head", "nope"])
+            .status
+            .code(),
+        Some(2)
+    );
+    assert_eq!(
+        verify_ledger(&[dir.join("missing").to_str().unwrap()])
+            .status
+            .code(),
+        Some(1)
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
