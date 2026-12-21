@@ -20,6 +20,11 @@ pub const MAX_PAYLOAD_BYTES: usize = 4 * 1024 * 1024;
 /// Production policy-signing public keys: (key_id, base64 Ed25519 public key).
 /// The matching private keys live only in the control plane. Populate before
 /// the first public release; until then use `CYGULARITY_POLICY_PUBKEY`.
+///
+/// Rotation: list the active key *and* a standby key. Bundles name their
+/// signer in `key_id`, so the control plane can switch to the standby key
+/// without breaking proxies already in the field; drop the old key from this
+/// list only once no supported release still depends on it.
 pub const BUILTIN_KEYS: &[(&str, &str)] = &[];
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -105,10 +110,7 @@ impl TrustedKeys {
     /// Built-in keys plus `CYGULARITY_POLICY_PUBKEY` (`kid:base64[,kid:base64]`).
     /// Malformed entries are skipped with a warning.
     pub fn load() -> Self {
-        let mut keys = Self::default();
-        for (kid, b64) in BUILTIN_KEYS {
-            keys.add(kid, b64);
-        }
+        let mut keys = Self::from_pairs(BUILTIN_KEYS);
         if let Ok(env) = std::env::var("CYGULARITY_POLICY_PUBKEY") {
             for entry in env.split(',').map(str::trim).filter(|e| !e.is_empty()) {
                 match entry.split_once(':') {
@@ -118,6 +120,15 @@ impl TrustedKeys {
                     ),
                 }
             }
+        }
+        keys
+    }
+
+    /// Keys from `(key_id, base64)` pairs, as in [`BUILTIN_KEYS`].
+    pub fn from_pairs(pairs: &[(&str, &str)]) -> Self {
+        let mut keys = Self::default();
+        for (kid, b64) in pairs {
+            keys.add(kid, b64);
         }
         keys
     }
@@ -237,6 +248,62 @@ pub(crate) mod tests {
             trusted().verify(&sign("not json", "k1")),
             Err(BundleError::BadPayload(_))
         ));
+    }
+
+    #[test]
+    fn rotation_active_and_standby_keys_both_verify() {
+        // Throwaway keys from fixed bytes: tests never touch real signing keys.
+        let active = SigningKey::from_bytes(&[11u8; 32]);
+        let standby = SigningKey::from_bytes(&[22u8; 32]);
+        let unknown = SigningKey::from_bytes(&[33u8; 32]);
+        let pub_b64 = |k: &SigningKey| B64.encode(k.verifying_key().to_bytes());
+        let (a, s) = (pub_b64(&active), pub_b64(&standby));
+        // Same shape and code path as BUILTIN_KEYS.
+        let keys =
+            TrustedKeys::from_pairs(&[("2026-active", a.as_str()), ("2027-standby", s.as_str())]);
+        assert_eq!(keys.len(), 2);
+
+        let signed_by = |k: &SigningKey, kid: &str| SignedBundle {
+            key_id: kid.into(),
+            payload: B64.encode(PAYLOAD),
+            signature: B64.encode(k.sign(PAYLOAD.as_bytes()).to_bytes()),
+        };
+        // Before and after the control plane switches signing keys.
+        assert_eq!(
+            keys.verify(&signed_by(&active, "2026-active"))
+                .unwrap()
+                .version,
+            3
+        );
+        assert_eq!(
+            keys.verify(&signed_by(&standby, "2027-standby"))
+                .unwrap()
+                .version,
+            3
+        );
+        // A key we do not trust is rejected, whatever id it claims.
+        assert!(matches!(
+            keys.verify(&signed_by(&unknown, "2028-unknown")),
+            Err(BundleError::UnknownKey(_))
+        ));
+        assert_eq!(
+            keys.verify(&signed_by(&unknown, "2026-active")),
+            Err(BundleError::BadSignature)
+        );
+        // Each key only vouches for its own id (no cross-key confusion).
+        assert_eq!(
+            keys.verify(&signed_by(&standby, "2026-active")),
+            Err(BundleError::BadSignature)
+        );
+    }
+
+    #[test]
+    fn builtin_keys_parse() {
+        // Every shipped production key must be valid; an empty list is fine pre-release.
+        assert_eq!(
+            TrustedKeys::from_pairs(BUILTIN_KEYS).len(),
+            BUILTIN_KEYS.len()
+        );
     }
 
     #[test]

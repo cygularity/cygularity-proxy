@@ -29,6 +29,26 @@ The workflow then:
 | GitHub repo `cygularity/homebrew-tap` with a `Formula/` dir | fine-grained token with contents:write on that repo in secret `HOMEBREW_TAP_TOKEN` |
 | Production policy-signing public key | `bundle::BUILTIN_KEYS` in `src/bundle.rs` (must be set before the first public release) |
 
+## Signing key rotation
+
+`BUILTIN_KEYS` takes several `(key_id, public key)` pairs, and each bundle names its signer in
+`key_id`. Ship the active key and a standby key together. The control plane can then switch to
+the standby key without breaking proxies already installed. Remove the old key only once no
+supported release depends on it. Private keys never go in this repo.
+
+## Pinned GitHub Actions
+
+Every action in `.github/workflows/` is pinned to a full commit SHA, with its version as a
+trailing comment. To update one, resolve the new tag's commit (use the `^{}` line for
+annotated tags) and replace both:
+
+```bash
+git ls-remote --tags https://github.com/actions/checkout.git | grep 'v4.4.0'
+```
+
+`dtolnay/rust-toolchain` is pinned to its `stable` branch commit and passed
+`toolchain: stable` explicitly. Stable Rust satisfies the crate's `rust-version` (1.89).
+
 ## Local dry run
 
 ```bash
