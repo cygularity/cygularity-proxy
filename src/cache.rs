@@ -1,0 +1,244 @@
+//! Local on-disk state, per workspace:
+//!
+//! ```text
+//! <base>/proxy_id                  random install id (no hostname/user)
+//! <base>/ws-<sha256(key)[..16]>/
+//!     policy.json                  last verified SignedBundle (re-verified on load)
+//!     spool.jsonl                  sanitized events awaiting upload
+//!     last_sync                    marker; mtime throttles background syncs
+//! ```
+//! `<base>` = `$CYGULARITY_CACHE_DIR`, else `$XDG_CACHE_HOME/cygularity`,
+//! else `~/.cache/cygularity`. Directories are 0700 and files 0600.
+
+use std::fs;
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime};
+
+use sha2::{Digest, Sha256};
+
+use crate::bundle::SignedBundle;
+
+pub fn base_dir() -> Option<PathBuf> {
+    if let Some(d) = std::env::var_os("CYGULARITY_CACHE_DIR").filter(|d| !d.is_empty()) {
+        return Some(PathBuf::from(d));
+    }
+    if let Some(d) = std::env::var_os("XDG_CACHE_HOME").filter(|d| !d.is_empty()) {
+        return Some(PathBuf::from(d).join("cygularity"));
+    }
+    std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cache").join("cygularity"))
+}
+
+fn create_private_dir(p: &Path) -> io::Result<()> {
+    let mut b = fs::DirBuilder::new();
+    b.recursive(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        b.mode(0o700);
+    }
+    b.create(p)
+}
+
+/// Atomically replace `path` with `bytes` (temp file + rename), owner-only.
+pub fn write_private(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let dir = path.parent().unwrap_or(Path::new("."));
+    let tmp = dir.join(format!(
+        ".{}.{}.tmp",
+        path.file_name().and_then(|n| n.to_str()).unwrap_or("f"),
+        std::process::id()
+    ));
+    {
+        let mut opts = fs::OpenOptions::new();
+        opts.create(true).write(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut f = opts.open(&tmp)?;
+        f.write_all(bytes)?;
+        f.sync_all()?;
+    }
+    fs::rename(&tmp, path)
+}
+
+#[derive(Debug, Clone)]
+pub struct Cache {
+    dir: PathBuf,
+}
+
+impl Cache {
+    /// Cache for the workspace identified by `api_key` (only a hash is used).
+    pub fn for_key(api_key: &str) -> Option<Self> {
+        Self::in_base(&base_dir()?, api_key)
+    }
+
+    pub fn in_base(base: &Path, api_key: &str) -> Option<Self> {
+        let h = hex::encode(Sha256::digest(api_key.as_bytes()));
+        let dir = base.join(format!("ws-{}", &h[..16]));
+        create_private_dir(&dir).ok()?;
+        Some(Self { dir })
+    }
+
+    pub fn dir(&self) -> &Path {
+        &self.dir
+    }
+
+    pub fn policy_path(&self) -> PathBuf {
+        self.dir.join("policy.json")
+    }
+
+    pub fn spool_path(&self) -> PathBuf {
+        self.dir.join("spool.jsonl")
+    }
+
+    fn marker_path(&self) -> PathBuf {
+        self.dir.join("last_sync")
+    }
+
+    /// The cached bundle *unverified*; callers must verify before use.
+    pub fn load_bundle(&self) -> Option<SignedBundle> {
+        let bytes = fs::read(self.policy_path()).ok()?;
+        serde_json::from_slice(&bytes).ok()
+    }
+
+    pub fn store_bundle(&self, b: &SignedBundle) -> io::Result<()> {
+        let bytes = serde_json::to_vec(b).map_err(io::Error::other)?;
+        write_private(&self.policy_path(), &bytes)
+    }
+
+    /// True (and the marker is touched) if no sync was attempted within `every`.
+    pub fn claim_sync_slot(&self, every: Duration) -> bool {
+        let p = self.marker_path();
+        let fresh = fs::metadata(&p)
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| SystemTime::now().duration_since(t).ok())
+            .is_some_and(|age| age < every);
+        if fresh {
+            return false;
+        }
+        write_private(&p, b"").is_ok()
+    }
+
+    pub fn spool_len(&self) -> u64 {
+        fs::metadata(self.spool_path()).map(|m| m.len()).unwrap_or(0)
+    }
+
+    /// Claim spooled events for upload by renaming them out of the way, so new
+    /// appends go to a fresh file and concurrent flushers never double-send.
+    /// Also reclaims batches left behind by a crashed flusher.
+    pub fn claim_spool(&self) -> Vec<PathBuf> {
+        let mut claimed = Vec::new();
+        let unique = || {
+            let n = SystemTime::now()
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            format!("{}-{n}", std::process::id())
+        };
+        let stale = Duration::from_secs(60);
+        if let Ok(entries) = fs::read_dir(&self.dir) {
+            for e in entries.flatten() {
+                let name = e.file_name();
+                let name = name.to_string_lossy();
+                if !(name.starts_with("spool.") && name.ends_with(".sending")) {
+                    continue;
+                }
+                let old = e
+                    .metadata()
+                    .and_then(|m| m.modified())
+                    .ok()
+                    .and_then(|t| SystemTime::now().duration_since(t).ok())
+                    .is_some_and(|a| a > stale);
+                if old {
+                    let to = self.dir.join(format!("spool.{}.sending", unique()));
+                    if fs::rename(e.path(), &to).is_ok() {
+                        claimed.push(to);
+                    }
+                }
+            }
+        }
+        let to = self.dir.join(format!("spool.{}.sending", unique()));
+        if fs::rename(self.spool_path(), &to).is_ok() {
+            claimed.push(to);
+        }
+        claimed
+    }
+}
+
+/// Stable random id for this installation (sent as `X-Cygularity-Proxy-Id`
+/// so the control plane can count proxies). Contains no host or user info.
+pub fn proxy_id() -> String {
+    let Some(base) = base_dir() else { return "ephemeral".into() };
+    let path = base.join("proxy_id");
+    if let Ok(s) = fs::read_to_string(&path) {
+        let s = s.trim();
+        if s.len() == 32 && s.chars().all(|c| c.is_ascii_hexdigit()) {
+            return s.to_string();
+        }
+    }
+    let mut h = Sha256::new();
+    let now = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap_or_default();
+    h.update(now.as_nanos().to_le_bytes());
+    h.update(std::process::id().to_le_bytes());
+    let stack_addr = &h as *const _ as usize;
+    h.update(stack_addr.to_le_bytes());
+    let id = hex::encode(&h.finalize()[..16]);
+    let _ = create_private_dir(&base).and_then(|_| write_private(&path, id.as_bytes()));
+    id
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tmp(name: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("cyg-cache-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        d
+    }
+
+    #[test]
+    fn per_key_dirs_do_not_contain_the_key() {
+        let base = tmp("keys");
+        let a = Cache::in_base(&base, "yg_test_aaaaaaaa").unwrap();
+        let b = Cache::in_base(&base, "yg_test_bbbbbbbb").unwrap();
+        assert_ne!(a.dir(), b.dir());
+        assert!(!a.dir().to_string_lossy().contains("yg_test"));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(fs::metadata(a.dir()).unwrap().permissions().mode() & 0o777, 0o700);
+        }
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn bundle_roundtrip_and_sync_throttle() {
+        let base = tmp("bundle");
+        let c = Cache::in_base(&base, "k").unwrap();
+        assert!(c.load_bundle().is_none());
+        let b = SignedBundle { key_id: "k1".into(), payload: "cA==".into(), signature: "c2ln".into() };
+        c.store_bundle(&b).unwrap();
+        assert_eq!(c.load_bundle(), Some(b));
+        assert!(c.claim_sync_slot(Duration::from_secs(30)));
+        assert!(!c.claim_sync_slot(Duration::from_secs(30)));
+        assert!(c.claim_sync_slot(Duration::ZERO));
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn spool_claim_moves_file() {
+        let base = tmp("spool");
+        let c = Cache::in_base(&base, "k").unwrap();
+        assert!(c.claim_spool().is_empty());
+        fs::write(c.spool_path(), b"{}\n").unwrap();
+        let claimed = c.claim_spool();
+        assert_eq!(claimed.len(), 1);
+        assert!(!c.spool_path().exists());
+        assert_eq!(fs::read(&claimed[0]).unwrap(), b"{}\n");
+        let _ = fs::remove_dir_all(&base);
+    }
+}

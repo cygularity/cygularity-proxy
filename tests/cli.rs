@@ -123,6 +123,7 @@ fn audit_log_contains_only_sanitized_events() {
     let o = Command::new(BIN)
         .args(["--audit-log", log.to_str().unwrap(), "--workspace-salt", "s1", "mcp", "--", "cat"])
         .env_remove("CYGULARITY_MODE")
+        .env_remove("CYGULARITY_API_KEY")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())

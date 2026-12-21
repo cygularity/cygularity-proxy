@@ -220,15 +220,10 @@ pub(crate) fn exit_code(status: std::process::ExitStatus) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::policy::{Mode, PolicyEngine};
-    use crate::audit::Auditor;
+    use crate::policy::Mode;
 
     fn fw(mode: Mode) -> Firewall {
-        Firewall {
-            engine: PolicyEngine::baseline(mode),
-            auditor: Auditor::silent(mode),
-            actor: "test".into(),
-        }
+        Firewall::new(Some(mode), "test")
     }
 
     const DROP: &str = r#"{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"postgres_query","arguments":{"sql":"DROP TABLE users;"}}}"#;

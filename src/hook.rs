@@ -48,11 +48,10 @@ pub fn handle_input(fw: &Firewall, input: &[u8]) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::audit::Auditor;
-    use crate::policy::{Mode, PolicyEngine};
+    use crate::policy::Mode;
 
     fn fw(mode: Mode) -> Firewall {
-        Firewall { engine: PolicyEngine::baseline(mode), auditor: Auditor::silent(mode), actor: "t".into() }
+        Firewall::new(Some(mode), "test")
     }
 
     #[test]

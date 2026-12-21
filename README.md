@@ -24,6 +24,12 @@ cygularity exec -- git push --force
 
 # Claude Code PreToolUse hook (reads hook JSON on stdin, prints a deny decision when blocked)
 cygularity --mode enforce hook
+
+# Fetch the latest workspace policy and upload spooled telemetry once
+cygularity sync
+
+# Show effective mode, policy version, plan and cache state
+cygularity status
 ```
 
 Example Claude Code hook config (`.claude/settings.json`):
@@ -47,9 +53,28 @@ Example Claude Code hook config (`.claude/settings.json`):
 | `--api-url` | `CYGULARITY_API_URL` | Control-plane URL |
 | `--actor` | `CYGULARITY_ACTOR` | Identity recorded on events (default `$USER`) |
 | `--audit-log` | `CYGULARITY_AUDIT_LOG` | Append sanitized events as JSON lines |
-| `--workspace-salt` | `CYGULARITY_WORKSPACE_SALT` | Salt for target hashes |
+| `--workspace-salt` | `CYGULARITY_WORKSPACE_SALT` | Override the salt for target hashes (normally comes from the workspace policy) |
+| | `CYGULARITY_POLICY_PUBKEY` | Extra trusted policy-signing keys, `key_id:base64[,...]` (dev / self-hosted) |
+| | `CYGULARITY_CACHE_DIR` | Cache location (default `~/.cache/cygularity`) |
 
-## Baseline rules
+The mode is chosen in this order: `--mode` / `CYGULARITY_MODE` if set, then the workspace mode from the dashboard (only if the plan includes blocking), then `monitor`.
+
+## Cloud sync and telemetry
+
+With an API key the proxy makes two kinds of outbound HTTPS call. It never listens on a port.
+
+- **Policy sync** (`GET /v1/policies/sync`, every 30s): the response is a bundle signed with Ed25519. The proxy applies it only if the signature verifies against a trusted key and the version is not older than the one it already has. Verified bundles are cached, so the proxy keeps enforcing them offline. If anything fails (network, auth, signature, parsing), the current rules stay in place.
+- **Telemetry** (`POST /v1/telemetry/events`): only sanitized events are sent, every 3s or 20 events. While the control plane is unreachable, events are kept in a size-capped local spool and uploaded later.
+- `mcp` does both in the background. `exec` and `hook` never touch the network on the hot path. They use the cached policy and spool events, and at most every 30s they start a detached `cygularity sync`.
+- The API key is sent only over HTTPS (plain HTTP is allowed for `localhost` only), and redirects are never followed.
+
+## Extension points
+
+- **Rules as data:** every rule, including the baseline, is a JSON `RuleSpec`. Rule packs and workspace rules in the signed bundle replace a baseline rule with the same `id` (or disable it with `"enabled": false`), or add new rules.
+- **`policy::Detector`:** pluggable detectors, such as a classifier sidecar.
+- **`sink::EventSink`:** pluggable destinations for sanitized events.
+
+## Baseline rules (built in, work offline)
 
 | Rule | Effect |
 |---|---|

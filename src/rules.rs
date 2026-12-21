@@ -1,0 +1,144 @@
+//! Rules as data.
+//!
+//! Every rule, including the built-in baseline, is a [`RuleSpec`] that can be
+//! expressed as JSON. Paid rule packs and workspace custom rules arrive in the
+//! signed policy bundle in exactly this format; the public engine just compiles
+//! and runs them.
+//!
+//! ```json
+//! { "id": "sql.drop", "description": "...", "effect": "block",
+//!   "match": { "type": "regex", "pattern": "(?i)\\bdrop\\s+table\\b" } }
+//! ```
+
+use serde::{Deserialize, Serialize};
+
+use crate::policy::Effect;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RuleSpec {
+    pub id: String,
+    #[serde(default)]
+    pub description: String,
+    pub effect: Effect,
+    /// A synced rule with `enabled: false` disables a baseline rule of the same id.
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(rename = "match")]
+    pub matcher: MatchSpec,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum MatchSpec {
+    /// Matches anywhere in the target.
+    Regex { pattern: String },
+    /// Some `;`-separated statement matches `pattern` but not `unless`.
+    StatementUnless { pattern: String, unless: String },
+}
+
+fn default_true() -> bool {
+    true
+}
+
+/// Overlay `overrides` onto `base`: same id replaces in place, new ids append.
+pub fn merge(base: Vec<RuleSpec>, overrides: &[RuleSpec]) -> Vec<RuleSpec> {
+    let mut out = base;
+    for o in overrides {
+        match out.iter_mut().find(|r| r.id == o.id) {
+            Some(slot) => *slot = o.clone(),
+            None => out.push(o.clone()),
+        }
+    }
+    out
+}
+
+fn regex(id: &str, effect: Effect, description: &str, pattern: &str) -> RuleSpec {
+    RuleSpec {
+        id: id.into(),
+        description: description.into(),
+        effect,
+        enabled: true,
+        matcher: MatchSpec::Regex { pattern: pattern.into() },
+    }
+}
+
+fn unless(id: &str, effect: Effect, description: &str, pattern: &str, unless: &str) -> RuleSpec {
+    RuleSpec {
+        id: id.into(),
+        description: description.into(),
+        effect,
+        enabled: true,
+        matcher: MatchSpec::StatementUnless { pattern: pattern.into(), unless: unless.into() },
+    }
+}
+
+/// Built-in baseline rules, available on every plan and fully offline.
+pub fn baseline() -> Vec<RuleSpec> {
+    use Effect::*;
+    vec![
+        // --- Destructive SQL -------------------------------------------------
+        regex("sql.drop", Block, "Drops a table, database or schema",
+            r"(?i)\bdrop\s+(?:table|database|schema)\b"),
+        regex("sql.truncate", Block, "Truncates a table",
+            r#"(?i)\btruncate\s+(?:table\s+)?["\w]"#),
+        unless("sql.delete_without_where", Block, "DELETE without a WHERE clause",
+            r"(?i)\bdelete\s+from\b", r"(?i)\bwhere\b"),
+        unless("sql.update_without_where", Block, "UPDATE without a WHERE clause",
+            r"(?i)\bupdate\s+\S+\s+set\b", r"(?i)\bwhere\b"),
+        regex("sql.grant_all", Alert, "Grants all privileges",
+            r"(?i)\bgrant\s+all\b"),
+        // --- Destructive shell ----------------------------------------------
+        regex("shell.rm_rf_root", Block, "Recursive force-delete of root, home or wildcard",
+            r"(?i)\brm\s+(?:-\S+\s+)*-[a-z]*(?:r[a-z]*f|f[a-z]*r)[a-z]*\s+(?:-\S+\s+)*(?:/|/\*|~/?|\$HOME/?|\*)(?:\s|$|[;&|)])"),
+        regex("shell.pipe_to_shell", Block, "Pipes a downloaded script into a shell",
+            r"(?i)\b(?:curl|wget)\b[^|;&]*\|\s*(?:sudo\s+)?(?:ba|z|da|k)?sh\b"),
+        regex("shell.git_force_push", Block, "Force-pushes git history",
+            r"\bgit\s+(?:-\S+\s+\S+\s+)*push\b[^;&|\n]*\s(?:--force|-f)(?:\s|$)"),
+        regex("shell.disk_destroy", Block, "Formats or overwrites a disk device",
+            r"\b(?:mkfs(?:\.\w+)?\s|dd\s+[^;&|\n]*\bof=/dev/(?:sd|nvme|disk|hd|xvd|rdisk))"),
+        regex("shell.chmod_world_writable", Alert, "Makes files world-writable",
+            r"\bchmod\s+(?:-R\s+)?0?777\b"),
+        // --- Secrets ---------------------------------------------------------
+        regex("secret.env_file", Block, "Accesses a .env secrets file",
+            r#"(?:^|[\s/'"=<>])\.env(?:\.(?:local|prod|production|dev|development|staging|test))?(?:$|[\s'";|&)])"#),
+        regex("secret.private_key", Block, "Contains a private key",
+            r"-----BEGIN (?:[A-Z]+ )*PRIVATE KEY-----"),
+        regex("secret.aws_access_key", Block, "Contains an AWS access key id",
+            r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b"),
+        regex("secret.github_token", Block, "Contains a GitHub token",
+            r"\b(?:gh[pousr]_[A-Za-z0-9]{36}|github_pat_[A-Za-z0-9_]{22,})\b"),
+        regex("secret.stripe_live_key", Block, "Contains a Stripe live secret key",
+            r"\b(?:sk|rk)_live_[A-Za-z0-9]{16,}\b"),
+        regex("secret.cygularity_key", Block, "Contains a Cygularity API key",
+            r"\byg_(?:live|test)_[A-Za-z0-9]{8,}\b"),
+    ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn spec_json_roundtrip() {
+        let json = r#"{"id":"x","effect":"block","match":{"type":"statement_unless","pattern":"a","unless":"b"}}"#;
+        let r: RuleSpec = serde_json::from_str(json).unwrap();
+        assert!(r.enabled);
+        assert_eq!(r.description, "");
+        assert_eq!(r.matcher, MatchSpec::StatementUnless { pattern: "a".into(), unless: "b".into() });
+        let back: RuleSpec = serde_json::from_str(&serde_json::to_string(&r).unwrap()).unwrap();
+        assert_eq!(back, r);
+    }
+
+    #[test]
+    fn merge_overrides_and_appends() {
+        let base = baseline();
+        let n = base.len();
+        let mut off = base[0].clone();
+        off.enabled = false;
+        let extra = regex("team.x", Effect::Alert, "", "x");
+        let merged = merge(base, &[off, extra]);
+        assert_eq!(merged.len(), n + 1);
+        assert!(!merged[0].enabled);
+        assert_eq!(merged[n].id, "team.x");
+    }
+}

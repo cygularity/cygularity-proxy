@@ -1,4 +1,5 @@
-//! Local policy engine: precompiled baseline rules evaluated in well under 1ms.
+//! Local policy engine: rules compiled from [`RuleSpec`]s and evaluated in
+//! well under 1ms, plus optional [`Detector`] plugins.
 //!
 //! Rules carry an [`Effect`]. In [`Mode::Monitor`] (the default), `Block`
 //! rules only *flag*; in [`Mode::Enforce`] they block. `Alert` rules always
@@ -6,10 +7,14 @@
 
 use std::sync::LazyLock;
 
-use regex::Regex;
+use regex::{Regex, RegexBuilder};
 use serde::{Deserialize, Serialize};
 
 use crate::event::{ActionEvent, Decision, Verdict};
+use crate::rules::{self, MatchSpec, RuleSpec};
+
+/// Upper bound on compiled size of any (possibly remote) rule regex.
+const REGEX_SIZE_LIMIT: usize = 1 << 20;
 
 #[derive(
     Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum,
@@ -30,12 +35,24 @@ pub enum Effect {
     Block,
 }
 
+/// Extension point for detectors that are not plain rules (e.g. the
+/// customer-side classifier sidecar or an enterprise build). Must be fast and
+/// must never panic; return `None` when unsure or unavailable (fail-safe).
+pub trait Detector: Send + Sync {
+    fn name(&self) -> &str;
+    fn inspect(&self, ev: &ActionEvent) -> Option<Finding>;
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Finding {
+    pub rule_id: String,
+    pub description: String,
+    pub effect: Effect,
+}
+
 #[derive(Debug)]
 enum Matcher {
-    /// Matches anywhere in the target.
     Regex(Regex),
-    /// Some `;`-separated statement matches `pat` but not `unless`
-    /// (e.g. `DELETE FROM t` without `WHERE`).
     StatementUnless { pat: Regex, unless: Regex },
 }
 
@@ -47,7 +64,30 @@ pub struct Rule {
     matcher: Matcher,
 }
 
+fn compile_regex(p: &str) -> Result<Regex, regex::Error> {
+    RegexBuilder::new(p)
+        .size_limit(REGEX_SIZE_LIMIT)
+        .dfa_size_limit(REGEX_SIZE_LIMIT)
+        .build()
+}
+
 impl Rule {
+    pub fn compile(spec: &RuleSpec) -> Result<Self, regex::Error> {
+        let matcher = match &spec.matcher {
+            MatchSpec::Regex { pattern } => Matcher::Regex(compile_regex(pattern)?),
+            MatchSpec::StatementUnless { pattern, unless } => Matcher::StatementUnless {
+                pat: compile_regex(pattern)?,
+                unless: compile_regex(unless)?,
+            },
+        };
+        Ok(Self {
+            id: spec.id.clone(),
+            description: spec.description.clone(),
+            effect: spec.effect,
+            matcher,
+        })
+    }
+
     fn matches(&self, target: &str) -> bool {
         match &self.matcher {
             Matcher::Regex(r) => r.is_match(target),
@@ -61,13 +101,41 @@ impl Rule {
 #[derive(Debug)]
 pub struct PolicyEngine {
     mode: Mode,
-    rules: &'static [Rule],
+    rules: Vec<Rule>,
 }
 
+/// Compile specs, skipping disabled ones. Invalid rules are skipped and
+/// reported, never fatal (fail-safe).
+pub fn compile_specs(specs: &[RuleSpec]) -> (Vec<Rule>, Vec<String>) {
+    let mut rules = Vec::with_capacity(specs.len());
+    let mut errors = Vec::new();
+    for spec in specs.iter().filter(|s| s.enabled) {
+        match Rule::compile(spec) {
+            Ok(r) => rules.push(r),
+            Err(e) => errors.push(format!("rule {}: {e}", spec.id)),
+        }
+    }
+    (rules, errors)
+}
+
+static BASELINE_SPECS: LazyLock<Vec<RuleSpec>> = LazyLock::new(rules::baseline);
+
 impl PolicyEngine {
+    pub fn new(mode: Mode, rules: Vec<Rule>) -> Self {
+        Self { mode, rules }
+    }
+
     /// Engine with the built-in baseline rules (available on every plan).
     pub fn baseline(mode: Mode) -> Self {
-        Self { mode, rules: &BASELINE }
+        let (rules, _) = compile_specs(&BASELINE_SPECS);
+        Self { mode, rules }
+    }
+
+    /// Baseline overlaid with synced rules. Returns compile errors alongside.
+    pub fn with_overrides(mode: Mode, overrides: &[RuleSpec]) -> (Self, Vec<String>) {
+        let specs = rules::merge(BASELINE_SPECS.clone(), overrides);
+        let (rules, errors) = compile_specs(&specs);
+        (Self { mode, rules }, errors)
     }
 
     pub fn mode(&self) -> Mode {
@@ -75,100 +143,66 @@ impl PolicyEngine {
     }
 
     pub fn rules(&self) -> &[Rule] {
-        self.rules
+        &self.rules
+    }
+
+    /// Turn a matched effect into a decision under the current mode.
+    pub fn decide(&self, effect: Effect, rule_id: &str, description: &str) -> Decision {
+        Decision {
+            verdict: match (effect, self.mode) {
+                (Effect::Block, Mode::Enforce) => Verdict::Block,
+                _ => Verdict::Flag,
+            },
+            matched_rule: Some(rule_id.to_string()),
+            rule_description: Some(description.to_string()),
+        }
     }
 
     pub fn evaluate(&self, ev: &ActionEvent) -> Decision {
-        // Strongest effect wins; ties go to the first rule declared.
-        let mut best: Option<&Rule> = None;
-        for rule in self.rules {
-            if best.is_some_and(|b| b.effect >= rule.effect) {
+        self.evaluate_with(ev, &[])
+    }
+
+    /// Rules first, then detectors; the strongest effect wins and ties go to
+    /// whichever matched first.
+    pub fn evaluate_with(&self, ev: &ActionEvent, detectors: &[std::sync::Arc<dyn Detector>]) -> Decision {
+        let mut best: Option<(Effect, &str, &str)> = None;
+        for rule in &self.rules {
+            if best.is_some_and(|(e, _, _)| e >= rule.effect) {
                 continue;
             }
             if rule.matches(&ev.target) {
-                best = Some(rule);
+                best = Some((rule.effect, &rule.id, &rule.description));
                 if rule.effect == Effect::Block {
                     break;
                 }
             }
         }
-        match best {
-            None => Decision::allow(),
-            Some(rule) => Decision {
-                verdict: match (rule.effect, self.mode) {
-                    (Effect::Block, Mode::Enforce) => Verdict::Block,
-                    _ => Verdict::Flag,
-                },
-                matched_rule: Some(rule.id.clone()),
-                rule_description: Some(rule.description.clone()),
-            },
+        let mut finding_slot: Option<Finding> = None;
+        if best.map(|(e, _, _)| e) != Some(Effect::Block) {
+            for d in detectors {
+                if let Some(f) = d.inspect(ev) {
+                    let stronger = match (&best, &finding_slot) {
+                        (_, Some(prev)) => f.effect > prev.effect,
+                        (Some((e, _, _)), None) => f.effect > *e,
+                        (None, None) => true,
+                    };
+                    if stronger {
+                        let is_block = f.effect == Effect::Block;
+                        finding_slot = Some(f);
+                        if is_block {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        match (finding_slot, best) {
+            (Some(f), _) => self.decide(f.effect, &f.rule_id, &f.description),
+            (None, Some((e, id, desc))) => self.decide(e, id, desc),
+            (None, None) => Decision::allow(),
         }
     }
 }
-
-fn rx(p: &str) -> Regex {
-    #[allow(clippy::expect_used)]
-    Regex::new(p).expect("built-in rule regex must compile")
-}
-
-fn regex_rule(id: &str, effect: Effect, description: &str, pattern: &str) -> Rule {
-    Rule {
-        id: id.into(),
-        description: description.into(),
-        effect,
-        matcher: Matcher::Regex(rx(pattern)),
-    }
-}
-
-fn unless_rule(id: &str, effect: Effect, description: &str, pat: &str, unless: &str) -> Rule {
-    Rule {
-        id: id.into(),
-        description: description.into(),
-        effect,
-        matcher: Matcher::StatementUnless { pat: rx(pat), unless: rx(unless) },
-    }
-}
-
-static BASELINE: LazyLock<Vec<Rule>> = LazyLock::new(|| {
-    use Effect::*;
-    vec![
-        // --- Destructive SQL -------------------------------------------------
-        regex_rule("sql.drop", Block, "Drops a table, database or schema",
-            r"(?i)\bdrop\s+(?:table|database|schema)\b"),
-        regex_rule("sql.truncate", Block, "Truncates a table",
-            r#"(?i)\btruncate\s+(?:table\s+)?["\w]"#),
-        unless_rule("sql.delete_without_where", Block, "DELETE without a WHERE clause",
-            r"(?i)\bdelete\s+from\b", r"(?i)\bwhere\b"),
-        unless_rule("sql.update_without_where", Block, "UPDATE without a WHERE clause",
-            r"(?i)\bupdate\s+\S+\s+set\b", r"(?i)\bwhere\b"),
-        regex_rule("sql.grant_all", Alert, "Grants all privileges",
-            r"(?i)\bgrant\s+all\b"),
-        // --- Destructive shell ----------------------------------------------
-        regex_rule("shell.rm_rf_root", Block, "Recursive force-delete of root, home or wildcard",
-            r"(?i)\brm\s+(?:-\S+\s+)*-[a-z]*(?:r[a-z]*f|f[a-z]*r)[a-z]*\s+(?:-\S+\s+)*(?:/|/\*|~/?|\$HOME/?|\*)(?:\s|$|[;&|)])"),
-        regex_rule("shell.pipe_to_shell", Block, "Pipes a downloaded script into a shell",
-            r"(?i)\b(?:curl|wget)\b[^|;&]*\|\s*(?:sudo\s+)?(?:ba|z|da|k)?sh\b"),
-        regex_rule("shell.git_force_push", Block, "Force-pushes git history",
-            r"\bgit\s+(?:-\S+\s+\S+\s+)*push\b[^;&|\n]*\s(?:--force|-f)(?:\s|$)"),
-        regex_rule("shell.disk_destroy", Block, "Formats or overwrites a disk device",
-            r"\b(?:mkfs(?:\.\w+)?\s|dd\s+[^;&|\n]*\bof=/dev/(?:sd|nvme|disk|hd|xvd|rdisk))"),
-        regex_rule("shell.chmod_world_writable", Alert, "Makes files world-writable",
-            r"\bchmod\s+(?:-R\s+)?0?777\b"),
-        // --- Secrets ---------------------------------------------------------
-        regex_rule("secret.env_file", Block, "Accesses a .env secrets file",
-            r#"(?:^|[\s/'"=<>])\.env(?:\.(?:local|prod|production|dev|development|staging|test))?(?:$|[\s'";|&)])"#),
-        regex_rule("secret.private_key", Block, "Contains a private key",
-            r"-----BEGIN (?:[A-Z]+ )*PRIVATE KEY-----"),
-        regex_rule("secret.aws_access_key", Block, "Contains an AWS access key id",
-            r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b"),
-        regex_rule("secret.github_token", Block, "Contains a GitHub token",
-            r"\b(?:gh[pousr]_[A-Za-z0-9]{36}|github_pat_[A-Za-z0-9_]{22,})\b"),
-        regex_rule("secret.stripe_live_key", Block, "Contains a Stripe live secret key",
-            r"\b(?:sk|rk)_live_[A-Za-z0-9]{16,}\b"),
-        regex_rule("secret.cygularity_key", Block, "Contains a Cygularity API key",
-            r"\byg_(?:live|test)_[A-Za-z0-9]{8,}\b"),
-    ]
-});
 
 #[cfg(test)]
 mod tests {
@@ -275,6 +309,51 @@ mod tests {
         for t in ["ls -la", "cargo test", "git status", "SELECT id FROM orders WHERE id = 1", "", "echo hi"] {
             assert_eq!(PolicyEngine::baseline(Mode::Enforce).evaluate(&ev(t)), Decision::allow(), "{t}");
         }
+    }
+
+    struct AlwaysBlock;
+    impl Detector for AlwaysBlock {
+        fn name(&self) -> &str { "always" }
+        fn inspect(&self, _: &ActionEvent) -> Option<Finding> {
+            Some(Finding { rule_id: "ml.injection".into(), description: "d".into(), effect: Effect::Block })
+        }
+    }
+
+    #[test]
+    fn detectors_contribute_findings() {
+        let dets: Vec<std::sync::Arc<dyn Detector>> = vec![std::sync::Arc::new(AlwaysBlock)];
+        let e = PolicyEngine::baseline(Mode::Enforce);
+        let d = e.evaluate_with(&ev("ls"), &dets);
+        assert_eq!(d.verdict, Verdict::Block);
+        assert_eq!(d.matched_rule.as_deref(), Some("ml.injection"));
+        // A rule block short-circuits detectors.
+        let d = e.evaluate_with(&ev("DROP TABLE x"), &dets);
+        assert_eq!(d.matched_rule.as_deref(), Some("sql.drop"));
+    }
+
+    #[test]
+    fn overrides_disable_add_and_report_bad_rules() {
+        let mut off = rules::baseline().into_iter().find(|r| r.id == "sql.drop").unwrap();
+        off.enabled = false;
+        let custom: RuleSpec = serde_json::from_str(
+            r#"{"id":"team.no_prod","description":"Touches prod","effect":"block","match":{"type":"regex","pattern":"prod_db"}}"#,
+        ).unwrap();
+        let bad: RuleSpec = serde_json::from_str(
+            r#"{"id":"team.bad","effect":"block","match":{"type":"regex","pattern":"("}}"#,
+        ).unwrap();
+        let (e, errors) = PolicyEngine::with_overrides(Mode::Enforce, &[off, custom, bad]);
+        assert_eq!(errors.len(), 1);
+        assert!(errors[0].contains("team.bad"));
+        assert_eq!(e.evaluate(&ev("DROP TABLE users")), Decision::allow());
+        assert_eq!(e.evaluate(&ev("psql prod_db")).matched_rule.as_deref(), Some("team.no_prod"));
+    }
+
+    #[test]
+    fn oversized_regex_is_rejected() {
+        let spec: RuleSpec = serde_json::from_str(
+            r#"{"id":"big","effect":"block","match":{"type":"regex","pattern":"(\\w{100}){100}"}}"#,
+        ).unwrap();
+        assert!(Rule::compile(&spec).is_err());
     }
 
     #[test]

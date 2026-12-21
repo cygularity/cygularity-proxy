@@ -1,0 +1,228 @@
+//! Signed policy bundles.
+//!
+//! `GET /v1/policies/sync` returns a [`SignedBundle`]: the policy payload as
+//! raw JSON bytes (base64) plus an Ed25519 signature over exactly those bytes.
+//! Signing raw bytes avoids JSON canonicalization pitfalls. The proxy only
+//! applies a bundle whose signature verifies against a trusted key, so a
+//! tampered network response or cache file cannot inject or remove rules.
+
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD as B64;
+use ed25519_dalek::{Signature, VerifyingKey};
+use serde::{Deserialize, Serialize};
+
+use crate::policy::Mode;
+use crate::rules::RuleSpec;
+
+/// Largest payload we accept (decoded).
+pub const MAX_PAYLOAD_BYTES: usize = 4 * 1024 * 1024;
+
+/// Production policy-signing public keys: (key_id, base64 Ed25519 public key).
+/// The matching private keys live only in the control plane. Populate before
+/// the first public release; until then use `CYGULARITY_POLICY_PUBKEY`.
+pub const BUILTIN_KEYS: &[(&str, &str)] = &[];
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SignedBundle {
+    pub key_id: String,
+    /// base64 of the UTF-8 JSON [`PolicyBundle`].
+    pub payload: String,
+    /// base64 Ed25519 signature over the decoded payload bytes.
+    pub signature: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PolicyBundle {
+    /// Monotonically increasing; older versions are rejected (anti-rollback).
+    pub version: u64,
+    pub workspace_id: String,
+    pub plan: String,
+    /// Workspace mode chosen in the dashboard.
+    #[serde(default)]
+    pub mode: Mode,
+    pub workspace_salt: String,
+    #[serde(default)]
+    pub entitlements: Entitlements,
+    /// Paid rule packs and workspace rules, overlaid on the baseline.
+    #[serde(default)]
+    pub rules: Vec<RuleSpec>,
+    #[serde(default)]
+    pub issued_at: u64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Entitlements {
+    /// Active blocking (team+). Without it the cloud mode is treated as monitor.
+    #[serde(default)]
+    pub blocking: bool,
+    /// Regex PII/secret redaction (team+).
+    #[serde(default)]
+    pub redaction: bool,
+    /// Customer-side classifier sidecar (business).
+    #[serde(default)]
+    pub classifier_sidecar: bool,
+}
+
+impl PolicyBundle {
+    /// Local configuration always wins (the proxy is open source; local gating
+    /// is advisory). Otherwise use the dashboard mode if the plan allows blocking.
+    pub fn effective_mode(&self, local: Option<Mode>) -> Mode {
+        local.unwrap_or(if self.entitlements.blocking { self.mode } else { Mode::Monitor })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BundleError {
+    UnknownKey(String),
+    Encoding(&'static str),
+    TooLarge,
+    BadSignature,
+    BadPayload(String),
+}
+
+impl std::fmt::Display for BundleError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::UnknownKey(k) => write!(f, "policy signed with untrusted key id `{k}`"),
+            Self::Encoding(what) => write!(f, "invalid base64 in {what}"),
+            Self::TooLarge => write!(f, "policy payload too large"),
+            Self::BadSignature => write!(f, "policy signature verification failed"),
+            Self::BadPayload(e) => write!(f, "invalid policy payload: {e}"),
+        }
+    }
+}
+
+impl std::error::Error for BundleError {}
+
+#[derive(Clone, Default)]
+pub struct TrustedKeys(Vec<(String, VerifyingKey)>);
+
+impl TrustedKeys {
+    /// Built-in keys plus `CYGULARITY_POLICY_PUBKEY` (`kid:base64[,kid:base64]`).
+    /// Malformed entries are skipped with a warning.
+    pub fn load() -> Self {
+        let mut keys = Self::default();
+        for (kid, b64) in BUILTIN_KEYS {
+            keys.add(kid, b64);
+        }
+        if let Ok(env) = std::env::var("CYGULARITY_POLICY_PUBKEY") {
+            for entry in env.split(',').map(str::trim).filter(|e| !e.is_empty()) {
+                match entry.split_once(':') {
+                    Some((kid, b64)) => keys.add(kid, b64),
+                    None => eprintln!("[cygularity] warning: ignoring malformed CYGULARITY_POLICY_PUBKEY entry"),
+                }
+            }
+        }
+        keys
+    }
+
+    pub fn add(&mut self, kid: &str, b64: &str) {
+        let parsed = B64
+            .decode(b64.trim())
+            .ok()
+            .and_then(|b| <[u8; 32]>::try_from(b.as_slice()).ok())
+            .and_then(|b| VerifyingKey::from_bytes(&b).ok());
+        match parsed {
+            Some(k) => self.0.push((kid.to_string(), k)),
+            None => eprintln!("[cygularity] warning: invalid policy public key for key id `{kid}`"),
+        }
+    }
+
+    pub fn from_keys(keys: Vec<(String, VerifyingKey)>) -> Self {
+        Self(keys)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    pub fn verify(&self, signed: &SignedBundle) -> Result<PolicyBundle, BundleError> {
+        let key = self
+            .0
+            .iter()
+            .find(|(kid, _)| *kid == signed.key_id)
+            .map(|(_, k)| k)
+            .ok_or_else(|| BundleError::UnknownKey(signed.key_id.clone()))?;
+        if signed.payload.len() > MAX_PAYLOAD_BYTES * 4 / 3 + 4 {
+            return Err(BundleError::TooLarge);
+        }
+        let payload = B64.decode(&signed.payload).map_err(|_| BundleError::Encoding("payload"))?;
+        let sig_bytes = B64.decode(&signed.signature).map_err(|_| BundleError::Encoding("signature"))?;
+        let sig = Signature::from_slice(&sig_bytes).map_err(|_| BundleError::BadSignature)?;
+        key.verify_strict(&payload, &sig).map_err(|_| BundleError::BadSignature)?;
+        serde_json::from_slice(&payload).map_err(|e| BundleError::BadPayload(e.to_string()))
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+    use ed25519_dalek::{Signer, SigningKey};
+
+    pub fn signing_key() -> SigningKey {
+        SigningKey::from_bytes(&[7u8; 32])
+    }
+
+    pub fn trusted() -> TrustedKeys {
+        TrustedKeys::from_keys(vec![("k1".into(), signing_key().verifying_key())])
+    }
+
+    pub fn sign(payload: &str, kid: &str) -> SignedBundle {
+        let sig = signing_key().sign(payload.as_bytes());
+        SignedBundle {
+            key_id: kid.into(),
+            payload: B64.encode(payload),
+            signature: B64.encode(sig.to_bytes()),
+        }
+    }
+
+    const PAYLOAD: &str = r#"{"version":3,"workspace_id":"ws_1","plan":"team","mode":"enforce","workspace_salt":"salty","entitlements":{"blocking":true},"rules":[]}"#;
+
+    #[test]
+    fn verifies_good_bundle() {
+        let b = trusted().verify(&sign(PAYLOAD, "k1")).unwrap();
+        assert_eq!(b.version, 3);
+        assert_eq!(b.plan, "team");
+        assert_eq!(b.effective_mode(None), Mode::Enforce);
+        assert_eq!(b.effective_mode(Some(Mode::Monitor)), Mode::Monitor);
+    }
+
+    #[test]
+    fn plan_without_blocking_forces_monitor() {
+        let p = PAYLOAD.replace(r#""blocking":true"#, r#""blocking":false"#);
+        let b = trusted().verify(&sign(&p, "k1")).unwrap();
+        assert_eq!(b.effective_mode(None), Mode::Monitor);
+        // ...but an explicit local choice is honoured.
+        assert_eq!(b.effective_mode(Some(Mode::Enforce)), Mode::Enforce);
+    }
+
+    #[test]
+    fn rejects_tampering_and_unknown_keys() {
+        let mut s = sign(PAYLOAD, "k1");
+        s.payload = B64.encode(PAYLOAD.replace("enforce", "monitor"));
+        assert_eq!(trusted().verify(&s), Err(BundleError::BadSignature));
+        assert!(matches!(trusted().verify(&sign(PAYLOAD, "k2")), Err(BundleError::UnknownKey(_))));
+        assert!(matches!(TrustedKeys::default().verify(&sign(PAYLOAD, "k1")), Err(BundleError::UnknownKey(_))));
+        let mut s = sign(PAYLOAD, "k1");
+        s.signature = "!!!".into();
+        assert_eq!(trusted().verify(&s), Err(BundleError::Encoding("signature")));
+        let mut s = sign(PAYLOAD, "k1");
+        s.signature = B64.encode([0u8; 10]);
+        assert_eq!(trusted().verify(&s), Err(BundleError::BadSignature));
+        assert!(matches!(trusted().verify(&sign("not json", "k1")), Err(BundleError::BadPayload(_))));
+    }
+
+    #[test]
+    fn invalid_public_keys_are_skipped() {
+        let mut k = TrustedKeys::default();
+        k.add("a", "not base64");
+        k.add("b", &B64.encode([1u8; 5]));
+        assert!(k.is_empty());
+        k.add("c", &B64.encode(signing_key().verifying_key().to_bytes()));
+        assert_eq!(k.len(), 1);
+    }
+}
