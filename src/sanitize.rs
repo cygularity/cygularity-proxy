@@ -25,7 +25,13 @@ pub fn clamp_identifier(s: &str) -> String {
     let out: String = s
         .chars()
         .take(MAX_IDENT)
-        .map(|c| if c.is_ascii_alphanumeric() || "_.:-$\"".contains(c) { c } else { '_' })
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || "_.:-$\"".contains(c) {
+                c
+            } else {
+                '_'
+            }
+        })
         .collect();
     if out.is_empty() { "_".to_string() } else { out }
 }
@@ -44,10 +50,14 @@ static SQL_BLOCK_COMMENT: LazyLock<Regex> = LazyLock::new(|| re(r"(?s)/\*.*?\*/"
 static SQL_STRING: LazyLock<Regex> = LazyLock::new(|| re(r"(?s)'(?:[^']|'')*'|\$\$.*?\$\$"));
 static SQL_NUMBER: LazyLock<Regex> = LazyLock::new(|| re(r"\b\d+(?:\.\d+)?\b"));
 static SQL_OBJECT_VERB: LazyLock<Regex> = LazyLock::new(|| {
-    re(r"(?i)^\s*(drop|create|alter|truncate)\s+(table|database|schema|index|view|user|role|function|trigger|sequence)\b")
+    re(
+        r"(?i)^\s*(drop|create|alter|truncate)\s+(table|database|schema|index|view|user|role|function|trigger|sequence)\b",
+    )
 });
 static SQL_TABLE: LazyLock<Regex> = LazyLock::new(|| {
-    re(r#"(?i)\b(?:from|into|update|join|table(?:\s+if\s+(?:not\s+)?exists)?|truncate)\s+((?:"[^"]{1,64}"|[a-z_][\w$]{0,63})(?:\.(?:"[^"]{1,64}"|[a-z_][\w$]{0,63}))?)"#)
+    re(
+        r#"(?i)\b(?:from|into|update|join|table(?:\s+if\s+(?:not\s+)?exists)?|truncate)\s+((?:"[^"]{1,64}"|[a-z_][\w$]{0,63})(?:\.(?:"[^"]{1,64}"|[a-z_][\w$]{0,63}))?)"#,
+    )
 });
 
 /// Remove comments, string literals and numbers so no literal values survive.
@@ -87,7 +97,11 @@ pub fn sql_summary(sql: &str) -> String {
             break;
         }
         let verb = if let Some(c) = SQL_OBJECT_VERB.captures(stmt) {
-            format!("{} {}", c[1].to_ascii_uppercase(), c[2].to_ascii_uppercase())
+            format!(
+                "{} {}",
+                c[1].to_ascii_uppercase(),
+                c[2].to_ascii_uppercase()
+            )
         } else {
             match first_word(stmt) {
                 Some(w) if SQL_VERBS.contains(&w.as_str()) => w,
@@ -107,7 +121,11 @@ pub fn sql_summary(sql: &str) -> String {
             parts.push(format!("{verb} {}", tables.join(", ")));
         }
     }
-    if parts.is_empty() { "SQL".to_string() } else { parts.join("; ") }
+    if parts.is_empty() {
+        "SQL".to_string()
+    } else {
+        parts.join("; ")
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -120,11 +138,65 @@ enum Tok {
     Op(&'static str),
 }
 
-/// Minimal quote-aware shell lexer. Never fails; unterminated quotes run to EOF.
+type Chars<'a> = std::iter::Peekable<std::str::Chars<'a>>;
+
+/// Read a heredoc delimiter word (`EOF`, `'EOF'`, `"EOF"`, `\EOF`), quotes removed.
+fn heredoc_delimiter(chars: &mut Chars<'_>) -> String {
+    let mut d = String::new();
+    while let Some(&c) = chars.peek() {
+        if c.is_whitespace() || "|&;<>()".contains(c) {
+            break;
+        }
+        chars.next();
+        match c {
+            '\'' | '"' => {
+                for n in chars.by_ref() {
+                    if n == c {
+                        break;
+                    }
+                    d.push(n);
+                }
+            }
+            '\\' => d.extend(chars.next()),
+            _ => d.push(c),
+        }
+    }
+    d
+}
+
+/// Skip heredoc bodies that start after a newline. Their lines are file
+/// contents, not commands, and must never reach a summary.
+fn skip_heredoc_bodies(chars: &mut Chars<'_>, pending: &mut Vec<(String, bool)>) {
+    for (delim, strip_tabs) in pending.drain(..) {
+        loop {
+            let mut line = String::new();
+            let mut eof = true;
+            for n in chars.by_ref() {
+                if n == '\n' {
+                    eof = false;
+                    break;
+                }
+                line.push(n);
+            }
+            let l = if strip_tabs {
+                line.trim_start_matches('\t')
+            } else {
+                &line
+            };
+            if l == delim || eof {
+                break;
+            }
+        }
+    }
+}
+
+/// Minimal quote-aware shell lexer. Never fails; unterminated quotes and
+/// heredocs run to EOF. Heredoc bodies are dropped.
 fn lex_shell(s: &str) -> Vec<Tok> {
     let mut toks = Vec::new();
     let mut cur = String::new();
     let mut in_word = false;
+    let mut heredocs: Vec<(String, bool)> = Vec::new();
     let mut chars = s.chars().peekable();
     let flush = |cur: &mut String, in_word: &mut bool, toks: &mut Vec<Tok>| {
         if *in_word {
@@ -163,16 +235,41 @@ fn lex_shell(s: &str) -> Vec<Tok> {
                     cur.push(e);
                 }
             }
+            '<' if chars.peek() == Some(&'<') => {
+                chars.next();
+                if chars.next_if_eq(&'<').is_some() {
+                    // `<<<` here-string: an ordinary redirection word.
+                    in_word = true;
+                    cur.push_str("<<<");
+                    continue;
+                }
+                flush(&mut cur, &mut in_word, &mut toks);
+                let strip_tabs = chars.next_if_eq(&'-').is_some();
+                while chars.next_if(|c| *c == ' ' || *c == '\t').is_some() {}
+                let delim = heredoc_delimiter(&mut chars);
+                if !delim.is_empty() {
+                    heredocs.push((delim, strip_tabs));
+                }
+            }
             '|' | '&' | ';' | '\n' => {
                 flush(&mut cur, &mut in_word, &mut toks);
                 let op = match (c, chars.peek()) {
-                    ('|', Some('|')) => { chars.next(); "||" }
-                    ('&', Some('&')) => { chars.next(); "&&" }
+                    ('|', Some('|')) => {
+                        chars.next();
+                        "||"
+                    }
+                    ('&', Some('&')) => {
+                        chars.next();
+                        "&&"
+                    }
                     ('|', _) => "|",
                     ('&', _) => "&",
                     _ => ";",
                 };
                 toks.push(Tok::Op(op));
+                if c == '\n' && !heredocs.is_empty() {
+                    skip_heredoc_bodies(&mut chars, &mut heredocs);
+                }
             }
             c if c.is_whitespace() => flush(&mut cur, &mut in_word, &mut toks),
             c => {
@@ -185,14 +282,39 @@ fn lex_shell(s: &str) -> Vec<Tok> {
     toks
 }
 
-const WRAPPERS: &[&str] = &["sudo", "env", "nohup", "time", "exec", "command", "nice", "doas"];
+const WRAPPERS: &[&str] = &[
+    "sudo", "env", "nohup", "time", "exec", "command", "nice", "doas",
+];
 const WRAPPER_VALUE_FLAGS: &[&str] = &["-u", "-g", "-U", "-C", "-n", "-h", "-p", "-D"];
 const SHELLS: &[&str] = &["sh", "bash", "zsh", "dash", "ksh", "fish"];
 /// Binaries whose first positional argument is a well-known subcommand.
 const MULTI: &[&str] = &[
-    "git", "docker", "kubectl", "npm", "npx", "yarn", "pnpm", "cargo", "pip", "pip3", "aws",
-    "gcloud", "az", "terraform", "helm", "gh", "brew", "apt", "apt-get", "systemctl", "go",
-    "dotnet", "make", "podman", "uv", "poetry",
+    "git",
+    "docker",
+    "kubectl",
+    "npm",
+    "npx",
+    "yarn",
+    "pnpm",
+    "cargo",
+    "pip",
+    "pip3",
+    "aws",
+    "gcloud",
+    "az",
+    "terraform",
+    "helm",
+    "gh",
+    "brew",
+    "apt",
+    "apt-get",
+    "systemctl",
+    "go",
+    "dotnet",
+    "make",
+    "podman",
+    "uv",
+    "poetry",
 ];
 
 static SAFE_BIN: LazyLock<Regex> = LazyLock::new(|| re(r"^[A-Za-z0-9_.+-]{1,64}$"));
@@ -220,13 +342,20 @@ fn segment_summary(words: &[String], depth: u8) -> Option<String> {
     }
     let bin_raw = words.get(i)?;
     let bin = basename(bin_raw);
-    let bin = if SAFE_BIN.is_match(bin) { bin.to_string() } else { "<cmd>".to_string() };
+    let bin = if SAFE_BIN.is_match(bin) {
+        bin.to_string()
+    } else {
+        "<cmd>".to_string()
+    };
 
     // `sh -c "<script>"`: summarize the inner script instead of leaking it.
     if SHELLS.contains(&bin.as_str()) && depth < 2 {
         if let (Some(flag), Some(script)) = (words.get(i + 1), words.get(i + 2)) {
             if flag == "-c" {
-                return Some(format!("{bin} -c: {}", shell_summary_depth(script, depth + 1)));
+                return Some(format!(
+                    "{bin} -c: {}",
+                    shell_summary_depth(script, depth + 1)
+                ));
             }
         }
     }
@@ -282,7 +411,11 @@ fn shell_summary_depth(cmd: &str, depth: u8) -> String {
         }
         out.push_str(s);
     }
-    if out.is_empty() { "<empty>".to_string() } else { out }
+    if out.is_empty() {
+        "<empty>".to_string()
+    } else {
+        out
+    }
 }
 
 /// Join argv into a single shell-quoted command line (used as the raw target).
@@ -290,7 +423,8 @@ pub fn shell_join(argv: &[String]) -> String {
     argv.iter()
         .map(|a| {
             if !a.is_empty()
-                && a.chars().all(|c| c.is_ascii_alphanumeric() || "-_./=:,@%+".contains(c))
+                && a.chars()
+                    .all(|c| c.is_ascii_alphanumeric() || "-_./=:,@%+".contains(c))
             {
                 a.clone()
             } else {
@@ -328,11 +462,16 @@ mod tests {
         );
         assert_eq!(s, "SELECT customers, orders");
         assert!(!s.contains("alice"));
-        let s = sql_summary("INSERT INTO secrets (k, v) VALUES ('api', 'sk_live_abc'); DELETE FROM logs");
+        let s = sql_summary(
+            "INSERT INTO secrets (k, v) VALUES ('api', 'sk_live_abc'); DELETE FROM logs",
+        );
         assert_eq!(s, "INSERT secrets; DELETE logs");
         // A literal that *looks* like a FROM clause must not leak a word.
         assert_eq!(sql_summary("SELECT 'from topsecret' AS x"), "SELECT");
-        assert_eq!(sql_summary("UPDATE public.users SET pw = 'x'"), "UPDATE public.users");
+        assert_eq!(
+            sql_summary("UPDATE public.users SET pw = 'x'"),
+            "UPDATE public.users"
+        );
         assert_eq!(sql_summary(""), "SQL");
     }
 
@@ -349,9 +488,18 @@ mod tests {
     fn shell_summary_structure_only() {
         assert_eq!(shell_summary("rm -rf /"), "rm");
         assert_eq!(shell_summary("git push --force origin main"), "git push");
-        assert_eq!(shell_summary("curl -H 'Authorization: Bearer xyz' https://x.io | sudo bash"), "curl | bash");
-        assert_eq!(shell_summary("FOO=bar sudo -u root /usr/bin/psql -c 'DROP TABLE x'"), "psql");
-        assert_eq!(shell_summary("bash -c \"cat .env && rm -rf ~\""), "bash -c: cat && rm");
+        assert_eq!(
+            shell_summary("curl -H 'Authorization: Bearer xyz' https://x.io | sudo bash"),
+            "curl | bash"
+        );
+        assert_eq!(
+            shell_summary("FOO=bar sudo -u root /usr/bin/psql -c 'DROP TABLE x'"),
+            "psql"
+        );
+        assert_eq!(
+            shell_summary("bash -c \"cat .env && rm -rf ~\""),
+            "bash -c: cat && rm"
+        );
         assert_eq!(shell_summary("echo 'a|b;c' && ls"), "echo && ls");
         assert_eq!(shell_summary("git -C /secret/repo push"), "git");
         assert_eq!(shell_summary(""), "<empty>");
@@ -360,8 +508,41 @@ mod tests {
     }
 
     #[test]
+    fn heredoc_bodies_never_reach_the_summary() {
+        let cmd = "cat > .npmrc <<EOF\nsk_live_SECRET123\n//registry/:_authToken=npm_TOKEN\nEOF\nnpm publish";
+        assert_eq!(shell_summary(cmd), "cat ; npm publish");
+        // Quoted delimiter, tab-stripped `<<-`, and two heredocs on one line.
+        assert_eq!(
+            shell_summary("python3 - <<'PY'\nimport os\nprint(os.environ)\nPY"),
+            "python3"
+        );
+        assert_eq!(
+            shell_summary("cat <<-END\n\tsecret_one\n\tEND\nls"),
+            "cat ; ls"
+        );
+        assert_eq!(
+            shell_summary("paste <<A <<B\nsecret_a\nA\nsecret_b\nB\nls"),
+            "paste ; ls"
+        );
+        // Unterminated: the rest is body, never commands.
+        assert_eq!(shell_summary("cat <<EOF\nsecret_x\nsecret_y"), "cat");
+        // Here-strings and plain `<` are not heredocs.
+        assert_eq!(shell_summary("grep x <<< \"$v\"\nls"), "grep ; ls");
+        assert_eq!(shell_summary("sort < in.txt\nls"), "sort ; ls");
+    }
+
+    #[test]
     fn shell_summary_survives_garbage() {
-        for s in ["'", "\"", "\\", "|||", "&&&;;;", "\"unterminated \\", "$(", "\u{0}\u{1}"] {
+        for s in [
+            "'",
+            "\"",
+            "\\",
+            "|||",
+            "&&&;;;",
+            "\"unterminated \\",
+            "$(",
+            "\u{0}\u{1}",
+        ] {
             let _ = shell_summary(s);
         }
         let many = "a | ".repeat(100);
@@ -370,7 +551,12 @@ mod tests {
 
     #[test]
     fn shell_join_quotes() {
-        let argv = vec!["echo".into(), "hello world".into(), "it's".into(), "".into()];
+        let argv = vec![
+            "echo".into(),
+            "hello world".into(),
+            "it's".into(),
+            "".into(),
+        ];
         assert_eq!(shell_join(&argv), r"echo 'hello world' 'it'\''s' ''");
     }
 

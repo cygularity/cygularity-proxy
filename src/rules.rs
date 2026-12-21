@@ -58,7 +58,9 @@ fn regex(id: &str, effect: Effect, description: &str, pattern: &str) -> RuleSpec
         description: description.into(),
         effect,
         enabled: true,
-        matcher: MatchSpec::Regex { pattern: pattern.into() },
+        matcher: MatchSpec::Regex {
+            pattern: pattern.into(),
+        },
     }
 }
 
@@ -68,11 +70,15 @@ fn unless(id: &str, effect: Effect, description: &str, pattern: &str, unless: &s
         description: description.into(),
         effect,
         enabled: true,
-        matcher: MatchSpec::StatementUnless { pattern: pattern.into(), unless: unless.into() },
+        matcher: MatchSpec::StatementUnless {
+            pattern: pattern.into(),
+            unless: unless.into(),
+        },
     }
 }
 
 /// Built-in baseline rules, available on every plan and fully offline.
+#[rustfmt::skip]
 pub fn baseline() -> Vec<RuleSpec> {
     use Effect::*;
     vec![
@@ -88,12 +94,13 @@ pub fn baseline() -> Vec<RuleSpec> {
         regex("sql.grant_all", Alert, "Grants all privileges",
             r"(?i)\bgrant\s+all\b"),
         // --- Destructive shell ----------------------------------------------
-        regex("shell.rm_rf_root", Block, "Recursive force-delete of root, home or wildcard",
-            r"(?i)\brm\s+(?:-\S+\s+)*-[a-z]*(?:r[a-z]*f|f[a-z]*r)[a-z]*\s+(?:-\S+\s+)*(?:/|/\*|~/?|\$HOME/?|\*)(?:\s|$|[;&|)])"),
+        // Any recursive flag (-rf, -r -f, -R, --recursive), in any position.
+        regex("shell.rm_rf_root", Block, "Recursive delete of root, home or wildcard",
+            r#"(?i)\brm\s+(?:-\S+\s+)*(?:-[a-z]*r[a-z]*|--recursive)\s+(?:-\S+\s+)*(?:/|/\*|~/?|\$HOME/?|\*)(?:\s|$|[;&|)'"`])"#),
         regex("shell.pipe_to_shell", Block, "Pipes a downloaded script into a shell",
             r"(?i)\b(?:curl|wget)\b[^|;&]*\|\s*(?:sudo\s+)?(?:ba|z|da|k)?sh\b"),
         regex("shell.git_force_push", Block, "Force-pushes git history",
-            r"\bgit\s+(?:-\S+\s+\S+\s+)*push\b[^;&|\n]*\s(?:--force|-f)(?:\s|$)"),
+            r#"\bgit\s+(?:-\S+\s+\S+\s+)*push\b[^;&|\n]*\s(?:--force|-[a-zA-Z]*f[a-zA-Z]*|\+[^\s'"`]+)(?:\s|$|[;&|)'"`])"#),
         regex("shell.disk_destroy", Block, "Formats or overwrites a disk device",
             r"\b(?:mkfs(?:\.\w+)?\s|dd\s+[^;&|\n]*\bof=/dev/(?:sd|nvme|disk|hd|xvd|rdisk))"),
         regex("shell.chmod_world_writable", Alert, "Makes files world-writable",
@@ -124,7 +131,13 @@ mod tests {
         let r: RuleSpec = serde_json::from_str(json).unwrap();
         assert!(r.enabled);
         assert_eq!(r.description, "");
-        assert_eq!(r.matcher, MatchSpec::StatementUnless { pattern: "a".into(), unless: "b".into() });
+        assert_eq!(
+            r.matcher,
+            MatchSpec::StatementUnless {
+                pattern: "a".into(),
+                unless: "b".into()
+            }
+        );
         let back: RuleSpec = serde_json::from_str(&serde_json::to_string(&r).unwrap()).unwrap();
         assert_eq!(back, r);
     }

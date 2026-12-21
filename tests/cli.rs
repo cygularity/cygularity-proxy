@@ -22,7 +22,10 @@ fn run(args: &[&str], mode: &str, stdin: &[u8]) -> Output {
 }
 
 fn lines(o: &Output) -> Vec<String> {
-    String::from_utf8_lossy(&o.stdout).lines().map(str::to_string).collect()
+    String::from_utf8_lossy(&o.stdout)
+        .lines()
+        .map(str::to_string)
+        .collect()
 }
 
 const ALLOWED: &str = r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"ls","arguments":{"path":"."}}}"#;
@@ -36,9 +39,18 @@ fn mcp_enforce_blocks_and_stays_transparent() {
     let o = run(&["mcp", "--", "cat"], "enforce", input.as_bytes());
     assert!(o.status.success(), "{o:?}");
     let out = lines(&o);
-    assert!(out.contains(&ALLOWED.to_string()), "allowed call forwarded: {out:?}");
-    assert!(out.contains(&GARBAGE.to_string()), "garbage forwarded unchanged: {out:?}");
-    assert!(!out.contains(&DROP.to_string()), "blocked call must not reach server");
+    assert!(
+        out.contains(&ALLOWED.to_string()),
+        "allowed call forwarded: {out:?}"
+    );
+    assert!(
+        out.contains(&GARBAGE.to_string()),
+        "garbage forwarded unchanged: {out:?}"
+    );
+    assert!(
+        !out.contains(&DROP.to_string()),
+        "blocked call must not reach server"
+    );
     let reply = out
         .iter()
         .find(|l| l.contains("\"isError\":true"))
@@ -57,7 +69,10 @@ fn mcp_monitor_forwards_everything() {
     assert!(out.contains(&DROP.to_string()));
     let err = String::from_utf8_lossy(&o.stderr);
     assert!(err.contains("FLAG rule=sql.drop"));
-    assert!(!err.contains("users;"), "stderr must carry summary, not raw SQL: {err}");
+    assert!(
+        !err.contains("users;"),
+        "stderr must carry summary, not raw SQL: {err}"
+    );
 }
 
 #[test]
@@ -68,7 +83,11 @@ fn mcp_propagates_server_exit_code() {
 
 #[test]
 fn mcp_missing_server_fails_cleanly() {
-    let o = run(&["mcp", "--", "/nonexistent/cygularity-test-server"], "monitor", b"");
+    let o = run(
+        &["mcp", "--", "/nonexistent/cygularity-test-server"],
+        "monitor",
+        b"",
+    );
     assert_eq!(o.status.code(), Some(1));
     assert!(String::from_utf8_lossy(&o.stderr).contains("failed to start MCP server"));
 }
@@ -121,7 +140,15 @@ fn audit_log_contains_only_sanitized_events() {
     let log = dir.join("audit.jsonl");
     let secret_sql = r#"{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"q","arguments":{"sql":"DELETE FROM users WHERE email='alice@corp.com'"}}}"#;
     let o = Command::new(BIN)
-        .args(["--audit-log", log.to_str().unwrap(), "--workspace-salt", "s1", "mcp", "--", "cat"])
+        .args([
+            "--audit-log",
+            log.to_str().unwrap(),
+            "--workspace-salt",
+            "s1",
+            "mcp",
+            "--",
+            "cat",
+        ])
         .env_remove("CYGULARITY_MODE")
         .env_remove("CYGULARITY_API_KEY")
         .stdin(Stdio::piped())
@@ -129,7 +156,10 @@ fn audit_log_contains_only_sanitized_events() {
         .stderr(Stdio::piped())
         .spawn()
         .and_then(|mut c| {
-            c.stdin.take().unwrap().write_all(format!("{secret_sql}\n").as_bytes())?;
+            c.stdin
+                .take()
+                .unwrap()
+                .write_all(format!("{secret_sql}\n").as_bytes())?;
             c.wait_with_output()
         })
         .unwrap();
@@ -140,6 +170,47 @@ fn audit_log_contains_only_sanitized_events() {
     assert_eq!(ev["verdict"], "allow");
     assert_eq!(ev["mode"], "monitor");
     assert_eq!(ev["target_hash"].as_str().unwrap().len(), 64);
-    assert!(!contents.contains("alice"), "raw literal leaked into audit log");
+    assert!(
+        !contents.contains("alice"),
+        "raw literal leaked into audit log"
+    );
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// SIGTERM to the proxy must also stop the MCP server it spawned.
+#[cfg(unix)]
+#[test]
+fn mcp_sigterm_stops_server() {
+    // Unusual duration + anchored pattern so pgrep matches only the server
+    // process, not the proxy (whose own argv contains the server command).
+    let secs = 3000 + std::process::id() % 1000;
+    let pattern = format!("^sleep {secs}$");
+    let mut child = Command::new(BIN)
+        .args(["mcp", "--", "sh", "-c", &format!("exec sleep {secs}")])
+        .env_remove("CYGULARITY_API_KEY")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let server_running = || {
+        Command::new("pgrep")
+            .args(["-f", &pattern])
+            .output()
+            .map(|o| !o.stdout.is_empty())
+            .unwrap_or(false)
+    };
+    let started = std::time::Instant::now();
+    while !server_running() && started.elapsed() < std::time::Duration::from_secs(5) {
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    assert!(server_running(), "server should have started");
+    Command::new("kill")
+        .args(["-TERM", &child.id().to_string()])
+        .status()
+        .unwrap();
+    let status = child.wait().unwrap();
+    assert_eq!(status.code(), Some(143), "proxy exits 128+SIGTERM");
+    std::thread::sleep(std::time::Duration::from_millis(200));
+    assert!(!server_running(), "MCP server must not be orphaned");
 }

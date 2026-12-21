@@ -123,7 +123,9 @@ impl Cache {
     }
 
     pub fn spool_len(&self) -> u64 {
-        fs::metadata(self.spool_path()).map(|m| m.len()).unwrap_or(0)
+        fs::metadata(self.spool_path())
+            .map(|m| m.len())
+            .unwrap_or(0)
     }
 
     /// Claim spooled events for upload by renaming them out of the way, so new
@@ -171,7 +173,9 @@ impl Cache {
 /// Stable random id for this installation (sent as `X-Cygularity-Proxy-Id`
 /// so the control plane can count proxies). Contains no host or user info.
 pub fn proxy_id() -> String {
-    let Some(base) = base_dir() else { return "ephemeral".into() };
+    let Some(base) = base_dir() else {
+        return "ephemeral".into();
+    };
     let path = base.join("proxy_id");
     if let Ok(s) = fs::read_to_string(&path) {
         let s = s.trim();
@@ -180,7 +184,9 @@ pub fn proxy_id() -> String {
         }
     }
     let mut h = Sha256::new();
-    let now = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap_or_default();
+    let now = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .unwrap_or_default();
     h.update(now.as_nanos().to_le_bytes());
     h.update(std::process::id().to_le_bytes());
     let stack_addr = &h as *const _ as usize;
@@ -210,7 +216,10 @@ mod tests {
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            assert_eq!(fs::metadata(a.dir()).unwrap().permissions().mode() & 0o777, 0o700);
+            assert_eq!(
+                fs::metadata(a.dir()).unwrap().permissions().mode() & 0o777,
+                0o700
+            );
         }
         let _ = fs::remove_dir_all(&base);
     }
@@ -220,7 +229,11 @@ mod tests {
         let base = tmp("bundle");
         let c = Cache::in_base(&base, "k").unwrap();
         assert!(c.load_bundle().is_none());
-        let b = SignedBundle { key_id: "k1".into(), payload: "cA==".into(), signature: "c2ln".into() };
+        let b = SignedBundle {
+            key_id: "k1".into(),
+            payload: "cA==".into(),
+            signature: "c2ln".into(),
+        };
         c.store_bundle(&b).unwrap();
         assert_eq!(c.load_bundle(), Some(b));
         assert!(c.claim_sync_slot(Duration::from_secs(30)));

@@ -33,11 +33,16 @@ pub struct CloudClient {
 /// Bearer tokens may only travel over HTTPS, except to a loopback dev server.
 fn validate_base(url: &str) -> Result<Url> {
     let u = Url::parse(url).with_context(|| format!("invalid API URL `{url}`"))?;
-    let loopback = matches!(u.host_str(), Some("localhost" | "127.0.0.1" | "[::1]" | "::1"));
+    let loopback = matches!(
+        u.host_str(),
+        Some("localhost" | "127.0.0.1" | "[::1]" | "::1")
+    );
     match u.scheme() {
         "https" => Ok(u),
         "http" if loopback => Ok(u),
-        _ => bail!("refusing to send API key to non-HTTPS URL `{url}` (http is allowed only for localhost)"),
+        _ => bail!(
+            "refusing to send API key to non-HTTPS URL `{url}` (http is allowed only for localhost)"
+        ),
     }
 }
 
@@ -80,19 +85,31 @@ impl CloudClient {
         match resp.status() {
             StatusCode::NOT_MODIFIED => return Ok(PolicyResponse::NotModified),
             StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => {
-                bail!("API key rejected by control plane (HTTP {})", resp.status().as_u16())
+                bail!(
+                    "API key rejected by control plane (HTTP {})",
+                    resp.status().as_u16()
+                )
             }
             s if !s.is_success() => bail!("policy sync failed with HTTP {}", s.as_u16()),
             _ => {}
         }
-        if resp.content_length().is_some_and(|l| l as usize > 2 * MAX_PAYLOAD_BYTES) {
+        if resp
+            .content_length()
+            .is_some_and(|l| l as usize > 2 * MAX_PAYLOAD_BYTES)
+        {
             bail!("policy response too large");
         }
-        let bytes = resp.bytes().await.context("reading policy response")?;
-        if bytes.len() > 2 * MAX_PAYLOAD_BYTES {
-            bail!("policy response too large");
+        // Stream with a cap: a chunked response has no Content-Length to check.
+        let mut resp = resp;
+        let mut bytes = Vec::new();
+        while let Some(chunk) = resp.chunk().await.context("reading policy response")? {
+            if bytes.len() + chunk.len() > 2 * MAX_PAYLOAD_BYTES {
+                bail!("policy response too large");
+            }
+            bytes.extend_from_slice(&chunk);
         }
-        let b: SignedBundle = serde_json::from_slice(&bytes).context("malformed policy response")?;
+        let b: SignedBundle =
+            serde_json::from_slice(&bytes).context("malformed policy response")?;
         Ok(PolicyResponse::Bundle(b))
     }
 
@@ -108,7 +125,10 @@ impl CloudClient {
             .await
             .context("telemetry request failed")?;
         if !resp.status().is_success() {
-            bail!("telemetry upload failed with HTTP {}", resp.status().as_u16());
+            bail!(
+                "telemetry upload failed with HTTP {}",
+                resp.status().as_u16()
+            );
         }
         Ok(())
     }

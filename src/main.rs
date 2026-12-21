@@ -18,7 +18,11 @@ use cygularity::telemetry;
 const MAX_HOOK_INPUT: u64 = 8 * 1024 * 1024;
 
 #[derive(Parser)]
-#[command(name = "cygularity", version, about = "Cygularity AI Action Firewall: local proxy for MCP and CLI agent actions")]
+#[command(
+    name = "cygularity",
+    version,
+    about = "Cygularity AI Action Firewall: local proxy for MCP and CLI agent actions"
+)]
 struct Cli {
     /// Override the workspace mode. Without it: the dashboard's mode if synced,
     /// otherwise monitor (never blocks).
@@ -27,10 +31,20 @@ struct Cli {
 
     /// Workspace API key (yg_live_... / yg_test_...). Optional: without it the
     /// proxy runs fully offline on built-in rules.
-    #[arg(long = "key", env = "CYGULARITY_API_KEY", global = true, hide_env_values = true)]
+    #[arg(
+        long = "key",
+        env = "CYGULARITY_API_KEY",
+        global = true,
+        hide_env_values = true
+    )]
     api_key: Option<String>,
 
-    #[arg(long, env = "CYGULARITY_API_URL", global = true, default_value = "https://api.cygularity.com")]
+    #[arg(
+        long,
+        env = "CYGULARITY_API_URL",
+        global = true,
+        default_value = "https://api.cygularity.com"
+    )]
     api_url: String,
 
     /// Identity recorded on events (defaults to $USER).
@@ -42,7 +56,12 @@ struct Cli {
     audit_log: Option<PathBuf>,
 
     /// Override the workspace salt for target hashes (normally from policy sync).
-    #[arg(long, env = "CYGULARITY_WORKSPACE_SALT", global = true, hide_env_values = true)]
+    #[arg(
+        long,
+        env = "CYGULARITY_WORKSPACE_SALT",
+        global = true,
+        hide_env_values = true
+    )]
     workspace_salt: Option<String>,
 
     #[command(subcommand)]
@@ -82,7 +101,11 @@ struct Ctx {
 impl Ctx {
     fn client(&self) -> Result<Option<CloudClient>> {
         match &self.api_key {
-            Some(k) => Ok(Some(CloudClient::new(&self.api_url, k, &cache::proxy_id())?)),
+            Some(k) => Ok(Some(CloudClient::new(
+                &self.api_url,
+                k,
+                &cache::proxy_id(),
+            )?)),
             None => Ok(None),
         }
     }
@@ -119,7 +142,10 @@ fn run(cli: Cli) -> Result<i32> {
     if let Some(p) = &cli.audit_log {
         match JsonlFileSink::open(p, None) {
             Ok(s) => fw = fw.with_sink(Box::new(s)),
-            Err(e) => eprintln!("[cygularity] warning: cannot open audit log {}: {e}", p.display()),
+            Err(e) => eprintln!(
+                "[cygularity] warning: cannot open audit log {}: {e}",
+                p.display()
+            ),
         }
     }
 
@@ -217,8 +243,14 @@ async fn run_sync(fw: Firewall, ctx: &Ctx, quiet: bool) -> Result<i32> {
         return Ok(if result.is_ok() { 0 } else { 1 });
     }
     match result {
-        Ok(SyncOutcome::Unchanged) => println!("policy: up to date (version {})", fmt_version(fw.applied_version())),
-        Ok(SyncOutcome::Updated { version, rule_errors }) => {
+        Ok(SyncOutcome::Unchanged) => println!(
+            "policy: up to date (version {})",
+            fmt_version(fw.applied_version())
+        ),
+        Ok(SyncOutcome::Updated {
+            version,
+            rule_errors,
+        }) => {
             println!("policy: updated to version {version}");
             for e in rule_errors {
                 println!("  skipped invalid rule: {e}");
@@ -250,7 +282,13 @@ fn status(fw: &Firewall, ctx: &Ctx, local_mode: Option<Mode>) {
     println!("mode:          {:?} ({source})", engine.mode());
     match &ctx.api_key {
         Some(k) => {
-            let kind = if k.starts_with("yg_live_") { "live" } else if k.starts_with("yg_test_") { "test" } else { "unrecognised format" };
+            let kind = if k.starts_with("yg_live_") {
+                "live"
+            } else if k.starts_with("yg_test_") {
+                "test"
+            } else {
+                "unrecognised format"
+            };
             println!("api key:       configured ({kind})");
         }
         None => println!("api key:       not configured (offline, baseline rules)"),
@@ -259,7 +297,11 @@ fn status(fw: &Firewall, ctx: &Ctx, local_mode: Option<Mode>) {
     match &bundle {
         Some(b) => println!(
             "policy:        version {} plan={} workspace={} blocking={} sidecar={}",
-            b.version, b.plan, b.workspace_id, b.entitlements.blocking, b.entitlements.classifier_sidecar
+            b.version,
+            b.plan,
+            b.workspace_id,
+            b.entitlements.blocking,
+            b.entitlements.classifier_sidecar
         ),
         None => println!("policy:        baseline only (no verified cached policy)"),
     }

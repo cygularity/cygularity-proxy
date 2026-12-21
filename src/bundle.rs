@@ -67,7 +67,11 @@ impl PolicyBundle {
     /// Local configuration always wins (the proxy is open source; local gating
     /// is advisory). Otherwise use the dashboard mode if the plan allows blocking.
     pub fn effective_mode(&self, local: Option<Mode>) -> Mode {
-        local.unwrap_or(if self.entitlements.blocking { self.mode } else { Mode::Monitor })
+        local.unwrap_or(if self.entitlements.blocking {
+            self.mode
+        } else {
+            Mode::Monitor
+        })
     }
 }
 
@@ -109,7 +113,9 @@ impl TrustedKeys {
             for entry in env.split(',').map(str::trim).filter(|e| !e.is_empty()) {
                 match entry.split_once(':') {
                     Some((kid, b64)) => keys.add(kid, b64),
-                    None => eprintln!("[cygularity] warning: ignoring malformed CYGULARITY_POLICY_PUBKEY entry"),
+                    None => eprintln!(
+                        "[cygularity] warning: ignoring malformed CYGULARITY_POLICY_PUBKEY entry"
+                    ),
                 }
             }
         }
@@ -150,10 +156,15 @@ impl TrustedKeys {
         if signed.payload.len() > MAX_PAYLOAD_BYTES * 4 / 3 + 4 {
             return Err(BundleError::TooLarge);
         }
-        let payload = B64.decode(&signed.payload).map_err(|_| BundleError::Encoding("payload"))?;
-        let sig_bytes = B64.decode(&signed.signature).map_err(|_| BundleError::Encoding("signature"))?;
+        let payload = B64
+            .decode(&signed.payload)
+            .map_err(|_| BundleError::Encoding("payload"))?;
+        let sig_bytes = B64
+            .decode(&signed.signature)
+            .map_err(|_| BundleError::Encoding("signature"))?;
         let sig = Signature::from_slice(&sig_bytes).map_err(|_| BundleError::BadSignature)?;
-        key.verify_strict(&payload, &sig).map_err(|_| BundleError::BadSignature)?;
+        key.verify_strict(&payload, &sig)
+            .map_err(|_| BundleError::BadSignature)?;
         serde_json::from_slice(&payload).map_err(|e| BundleError::BadPayload(e.to_string()))
     }
 }
@@ -205,15 +216,27 @@ pub(crate) mod tests {
         let mut s = sign(PAYLOAD, "k1");
         s.payload = B64.encode(PAYLOAD.replace("enforce", "monitor"));
         assert_eq!(trusted().verify(&s), Err(BundleError::BadSignature));
-        assert!(matches!(trusted().verify(&sign(PAYLOAD, "k2")), Err(BundleError::UnknownKey(_))));
-        assert!(matches!(TrustedKeys::default().verify(&sign(PAYLOAD, "k1")), Err(BundleError::UnknownKey(_))));
+        assert!(matches!(
+            trusted().verify(&sign(PAYLOAD, "k2")),
+            Err(BundleError::UnknownKey(_))
+        ));
+        assert!(matches!(
+            TrustedKeys::default().verify(&sign(PAYLOAD, "k1")),
+            Err(BundleError::UnknownKey(_))
+        ));
         let mut s = sign(PAYLOAD, "k1");
         s.signature = "!!!".into();
-        assert_eq!(trusted().verify(&s), Err(BundleError::Encoding("signature")));
+        assert_eq!(
+            trusted().verify(&s),
+            Err(BundleError::Encoding("signature"))
+        );
         let mut s = sign(PAYLOAD, "k1");
         s.signature = B64.encode([0u8; 10]);
         assert_eq!(trusted().verify(&s), Err(BundleError::BadSignature));
-        assert!(matches!(trusted().verify(&sign("not json", "k1")), Err(BundleError::BadPayload(_))));
+        assert!(matches!(
+            trusted().verify(&sign("not json", "k1")),
+            Err(BundleError::BadPayload(_))
+        ));
     }
 
     #[test]

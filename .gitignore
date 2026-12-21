@@ -13,3 +13,6 @@ audit*.jsonl
 .DS_Store
 .idea/
 .vscode/
+
+# Release build output
+/dist

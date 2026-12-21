@@ -1,0 +1,53 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo fmt --check
+      - run: cargo clippy --all-targets --locked -- -D warnings
+      # The end-to-end tests drive Unix tools (cat, sh); Windows builds and lints only.
+      - if: runner.os != 'Windows'
+        run: cargo test --locked
+      - if: runner.os == 'Windows'
+        run: cargo build --locked
+
+  packaging:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Docker image builds from source
+        run: docker build -t cygularity/proxy:ci . && docker run --rm cygularity/proxy:ci --version
+      - name: npm packages assemble
+        run: |
+          id=$(docker create cygularity/proxy:ci)
+          mkdir -p dist/bin/x86_64-unknown-linux-musl
+          docker cp "$id":/usr/local/bin/cygularity dist/bin/x86_64-unknown-linux-musl/cygularity
+          docker rm "$id"
+          version=$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[0].version')
+          node scripts/npm-packages.mjs --version "$version" --binaries dist/bin --out dist/npm --allow-missing
+          cd dist/npm && for d in */; do (cd "$d" && npm pack --dry-run >/dev/null); done

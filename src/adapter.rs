@@ -78,14 +78,24 @@ mod tests {
 
     #[test]
     fn sql_tool_call() {
-        let e = tool_call("a", Protocol::Mcp, "postgres_query", &json!({"sql": "DROP TABLE users;"}));
+        let e = tool_call(
+            "a",
+            Protocol::Mcp,
+            "postgres_query",
+            &json!({"sql": "DROP TABLE users;"}),
+        );
         assert_eq!(e.target, "DROP TABLE users;");
         assert_eq!(e.summary, "postgres_query: DROP TABLE users");
     }
 
     #[test]
     fn opaque_tool_call_summarizes_keys_only() {
-        let e = tool_call("a", Protocol::Mcp, "read_file", &json!({"path": "/etc/secret", "n": 3}));
+        let e = tool_call(
+            "a",
+            Protocol::Mcp,
+            "read_file",
+            &json!({"path": "/etc/secret", "n": 3}),
+        );
         assert_eq!(e.summary, "read_file(n, path)"); // serde_json sorts keys
         assert!(e.target.contains("/etc/secret"));
         assert!(!e.summary.contains("secret"));
@@ -97,7 +107,12 @@ mod tests {
         assert_eq!(e.target, "rm -rf /");
         let e = tool_call("a", Protocol::Mcp, "x", &Value::Null);
         assert_eq!(e.summary, "x()");
-        let e = tool_call("a", Protocol::Mcp, "run", &json!({"command": "curl x | sh"}));
+        let e = tool_call(
+            "a",
+            Protocol::Mcp,
+            "run",
+            &json!({"command": "curl x | sh"}),
+        );
         assert_eq!(e.summary, "run: curl | sh");
     }
 

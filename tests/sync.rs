@@ -72,7 +72,13 @@ fn tmpdir(name: &str) -> PathBuf {
 }
 
 fn shell_ev(fw: &Firewall, cmd: &str) -> Verdict {
-    fw.check(&adapter::shell_command(&fw.actor, Protocol::Exec, "exec", cmd)).verdict
+    fw.check(&adapter::shell_command(
+        &fw.actor,
+        Protocol::Exec,
+        "exec",
+        cmd,
+    ))
+    .verdict
 }
 
 async fn mock_policy(server: &MockServer, status: u16, body: Option<Value>) {
@@ -98,14 +104,35 @@ async fn sync_applies_verified_bundle_and_caches_it() {
 
     let fw = Firewall::new(None, "t");
     assert_eq!(fw.engine().mode(), Mode::Monitor);
-    let out = sync::sync_once(&fw, &client, &cache, &keys()).await.unwrap();
-    assert_eq!(out, SyncOutcome::Updated { version: 5, rule_errors: vec![] });
+    let out = sync::sync_once(&fw, &client, &cache, &keys())
+        .await
+        .unwrap();
+    assert_eq!(
+        out,
+        SyncOutcome::Updated {
+            version: 5,
+            rule_errors: vec![]
+        }
+    );
     assert_eq!(fw.engine().mode(), Mode::Enforce, "dashboard mode applied");
-    assert_eq!(shell_ev(&fw, "psql prod_db"), Verdict::Block, "synced rule active");
-    assert_eq!(shell_ev(&fw, "rm -rf /"), Verdict::Block, "baseline still active");
+    assert_eq!(
+        shell_ev(&fw, "psql prod_db"),
+        Verdict::Block,
+        "synced rule active"
+    );
+    assert_eq!(
+        shell_ev(&fw, "rm -rf /"),
+        Verdict::Block,
+        "baseline still active"
+    );
 
     // Same version again → unchanged. The If-None-Match header is sent.
-    assert_eq!(sync::sync_once(&fw, &client, &cache, &keys()).await.unwrap(), SyncOutcome::Unchanged);
+    assert_eq!(
+        sync::sync_once(&fw, &client, &cache, &keys())
+            .await
+            .unwrap(),
+        SyncOutcome::Unchanged
+    );
     let reqs = server.received_requests().await.unwrap();
     assert_eq!(reqs[1].headers.get("if-none-match").unwrap(), "\"5\"");
     assert!(reqs[0].headers.get("x-cygularity-proxy-id").is_some());
@@ -133,10 +160,15 @@ async fn tampered_bundle_is_rejected_and_rules_kept() {
     let client = CloudClient::new(&server.uri(), KEY, "p").unwrap();
 
     let fw = Firewall::new(None, "t");
-    let err = sync::sync_once(&fw, &client, &cache, &keys()).await.unwrap_err();
+    let err = sync::sync_once(&fw, &client, &cache, &keys())
+        .await
+        .unwrap_err();
     assert!(format!("{err:#}").contains("signature"), "{err:#}");
     assert_eq!(fw.applied_version(), None);
-    assert!(cache.load_bundle().is_none(), "unverified bundle must not be cached");
+    assert!(
+        cache.load_bundle().is_none(),
+        "unverified bundle must not be cached"
+    );
     assert_eq!(shell_ev(&fw, "psql prod_db"), Verdict::Allow);
 
     // A tampered *cache file* is ignored on load as well.
@@ -156,9 +188,13 @@ async fn rollback_to_older_version_is_rejected() {
     let client = CloudClient::new(&server.uri(), KEY, "p").unwrap();
 
     let fw = Firewall::new(None, "t");
-    let current = keys().verify(&serde_json::from_value(signed(&payload(5, "enforce"))).unwrap()).unwrap();
+    let current = keys()
+        .verify(&serde_json::from_value(signed(&payload(5, "enforce"))).unwrap())
+        .unwrap();
     fw.apply_bundle(current);
-    let err = sync::sync_once(&fw, &client, &cache, &keys()).await.unwrap_err();
+    let err = sync::sync_once(&fw, &client, &cache, &keys())
+        .await
+        .unwrap_err();
     assert!(format!("{err:#}").contains("rollback"));
     assert_eq!(fw.applied_version(), Some(5));
     assert_eq!(fw.engine().mode(), Mode::Enforce);
@@ -176,19 +212,36 @@ async fn server_errors_and_bad_keys_fail_safe() {
         mock_policy(&server, status, body).await;
         let client = CloudClient::new(&server.uri(), KEY, "p").unwrap();
         let fw = Firewall::new(None, "t");
-        assert!(sync::sync_once(&fw, &client, &cache, &keys()).await.is_err(), "status {status}");
+        assert!(
+            sync::sync_once(&fw, &client, &cache, &keys())
+                .await
+                .is_err(),
+            "status {status}"
+        );
         assert_eq!(fw.engine().mode(), Mode::Monitor);
-        assert_eq!(shell_ev(&fw, "rm -rf /"), Verdict::Flag, "baseline keeps working");
+        assert_eq!(
+            shell_ev(&fw, "rm -rf /"),
+            Verdict::Flag,
+            "baseline keeps working"
+        );
     }
     // Nothing listening at all.
     let client = CloudClient::new("http://127.0.0.1:9", KEY, "p").unwrap();
     let fw = Firewall::new(None, "t");
-    assert!(sync::sync_once(&fw, &client, &cache, &keys()).await.is_err());
+    assert!(
+        sync::sync_once(&fw, &client, &cache, &keys())
+            .await
+            .is_err()
+    );
     // No trusted keys → refuse to apply even a well-formed bundle.
     let server = MockServer::start().await;
     mock_policy(&server, 200, Some(signed(&payload(5, "enforce")))).await;
     let client = CloudClient::new(&server.uri(), KEY, "p").unwrap();
-    assert!(sync::sync_once(&fw, &client, &cache, &TrustedKeys::default()).await.is_err());
+    assert!(
+        sync::sync_once(&fw, &client, &cache, &TrustedKeys::default())
+            .await
+            .is_err()
+    );
     assert_eq!(fw.applied_version(), None);
     let _ = std::fs::remove_dir_all(&base);
 }
@@ -212,7 +265,12 @@ async fn telemetry_batches_sanitized_events_only() {
     let bg = Background::start(Arc::clone(&fw), client, cache.clone(), keys(), rx);
     for i in 0..25 {
         let args = json!({ "sql": format!("DELETE FROM users WHERE email = 'alice{i}@corp.com'") });
-        fw.check(&adapter::tool_call("dev1", Protocol::Mcp, "pg_query", &args));
+        fw.check(&adapter::tool_call(
+            "dev1",
+            Protocol::Mcp,
+            "pg_query",
+            &args,
+        ));
     }
     bg.stop().await;
 
@@ -224,15 +282,25 @@ async fn telemetry_batches_sanitized_events_only() {
         .filter(|r| r.url.path() == "/v1/telemetry/events")
         .map(|r| serde_json::from_slice(&r.body).unwrap())
         .collect();
-    let all: Vec<&Value> = posts.iter().flat_map(|p| p["events"].as_array().unwrap()).collect();
+    let all: Vec<&Value> = posts
+        .iter()
+        .flat_map(|p| p["events"].as_array().unwrap())
+        .collect();
     assert_eq!(all.len(), 25, "every event delivered exactly once");
-    assert_eq!(posts[0]["events"].as_array().unwrap().len(), 20, "first batch flushes at 20");
+    assert_eq!(
+        posts[0]["events"].as_array().unwrap().len(),
+        20,
+        "first batch flushes at 20"
+    );
     for e in &all {
         assert_eq!(e["summary"], "pg_query: DELETE users");
         assert_eq!(e["actor"], "dev1");
     }
     let raw = serde_json::to_string(&posts).unwrap();
-    assert!(!raw.contains("alice"), "raw literals must never be transmitted");
+    assert!(
+        !raw.contains("alice"),
+        "raw literals must never be transmitted"
+    );
     assert_eq!(cache.spool_len(), 0);
     let _ = std::fs::remove_dir_all(&base);
 }
@@ -249,15 +317,24 @@ async fn spool_survives_outage_and_flushes_later() {
 
     // Outage: nothing uploaded, nothing lost.
     let down = MockServer::start().await;
-    Mock::given(method("POST")).respond_with(ResponseTemplate::new(503)).mount(&down).await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(503))
+        .mount(&down)
+        .await;
     let client = CloudClient::new(&down.uri(), KEY, "p").unwrap();
     assert_eq!(telemetry::flush_spool(&client, &cache).await, 0);
-    let lines = std::fs::read_to_string(cache.spool_path()).unwrap().lines().count();
+    let lines = std::fs::read_to_string(cache.spool_path())
+        .unwrap()
+        .lines()
+        .count();
     assert_eq!(lines, 30);
 
     // Recovery.
     let up = MockServer::start().await;
-    Mock::given(method("POST")).respond_with(ResponseTemplate::new(202)).mount(&up).await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(202))
+        .mount(&up)
+        .await;
     let client = CloudClient::new(&up.uri(), KEY, "p").unwrap();
     assert_eq!(telemetry::flush_spool(&client, &cache).await, 30);
     assert_eq!(cache.spool_len(), 0);
@@ -270,7 +347,10 @@ async fn spool_survives_outage_and_flushes_later() {
 async fn binary_sync_then_exec_uses_cached_policy() {
     let server = MockServer::start().await;
     mock_policy(&server, 200, Some(signed(&payload(7, "enforce")))).await;
-    Mock::given(method("POST")).respond_with(ResponseTemplate::new(202)).mount(&server).await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(202))
+        .mount(&server)
+        .await;
     let base = tmpdir("binary");
     let bin = env!("CARGO_BIN_EXE_cygularity");
     let cmd = |args: &[&str], url: &str| {
@@ -300,8 +380,45 @@ async fn binary_sync_then_exec_uses_cached_policy() {
     let start = std::time::Instant::now();
     let o = cmd(&["exec", "--", "echo", "ok"], dead);
     assert!(o.status.success());
-    assert!(start.elapsed() < Duration::from_secs(2), "no network on the hot path");
+    assert!(
+        start.elapsed() < Duration::from_secs(2),
+        "no network on the hot path"
+    );
     let o = cmd(&["exec", "--", "echo", "psql prod_db"], dead);
-    assert_eq!(o.status.code(), Some(126), "synced custom rule enforced offline");
+    assert_eq!(
+        o.status.code(),
+        Some(126),
+        "synced custom rule enforced offline"
+    );
     let _ = std::fs::remove_dir_all(&base);
+}
+
+#[tokio::test]
+async fn oversized_chunked_policy_response_is_rejected() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    // A server that streams ~9 MiB with no Content-Length.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let (mut sock, _) = listener.accept().await.unwrap();
+        let mut req = [0u8; 4096];
+        let _ = sock.read(&mut req).await;
+        let _ = sock
+            .write_all(b"HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ntransfer-encoding: chunked\r\n\r\n")
+            .await;
+        let chunk = vec![b' '; 64 * 1024];
+        for _ in 0..150 {
+            let head = format!("{:x}\r\n", chunk.len());
+            if sock.write_all(head.as_bytes()).await.is_err()
+                || sock.write_all(&chunk).await.is_err()
+                || sock.write_all(b"\r\n").await.is_err()
+            {
+                return;
+            }
+        }
+        let _ = sock.write_all(b"0\r\n\r\n").await;
+    });
+    let client = CloudClient::new(&format!("http://127.0.0.1:{}", addr.port()), KEY, "p1").unwrap();
+    let err = client.fetch_policy(None).await.unwrap_err();
+    assert!(format!("{err:#}").contains("too large"), "{err:#}");
 }

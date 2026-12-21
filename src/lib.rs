@@ -1,7 +1,10 @@
 //! Cygularity proxy: the customer-hosted data plane of the Cygularity AI
 //! Action Firewall. Raw prompts, query results, secrets and code never leave
 //! this process; only [`event::SanitizedEvent`]s may be transmitted.
-#![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used, clippy::panic))]
+#![cfg_attr(
+    not(test),
+    deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)
+)]
 
 pub mod adapter;
 pub mod bundle;
@@ -44,7 +47,9 @@ impl Firewall {
     /// Baseline rules, in `local_mode` or the safe default (monitor).
     pub fn new(local_mode: Option<Mode>, actor: impl Into<String>) -> Self {
         Self {
-            engine: RwLock::new(Arc::new(PolicyEngine::baseline(local_mode.unwrap_or_default()))),
+            engine: RwLock::new(Arc::new(PolicyEngine::baseline(
+                local_mode.unwrap_or_default(),
+            ))),
             salt: RwLock::new("local".into()),
             applied: RwLock::new(None),
             local_mode,
@@ -95,7 +100,10 @@ impl Firewall {
     }
 
     pub fn applied_version(&self) -> Option<u64> {
-        self.applied.read().ok().and_then(|g| g.as_ref().map(|b| b.version))
+        self.applied
+            .read()
+            .ok()
+            .and_then(|g| g.as_ref().map(|b| b.version))
     }
 
     /// Swap in a verified bundle. Returns rule compile errors (those rules are

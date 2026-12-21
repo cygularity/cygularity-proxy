@@ -36,14 +36,20 @@ enum Check {
 
 /// Pure, panic-free handling of one client→server line.
 pub fn handle_client_line(fw: &Firewall, line: &[u8]) -> Outcome {
-    let passthrough = || Outcome { forward: Some(line.to_vec()), replies: Vec::new() };
+    let passthrough = || Outcome {
+        forward: Some(line.to_vec()),
+        replies: Vec::new(),
+    };
     let Ok(value) = serde_json::from_slice::<Value>(line) else {
         return passthrough();
     };
     match value {
         Value::Object(msg) => match check_message(fw, &msg) {
             Check::Pass => passthrough(),
-            Check::Blocked(reply) => Outcome { forward: None, replies: reply.into_iter().collect() },
+            Check::Blocked(reply) => Outcome {
+                forward: None,
+                replies: reply.into_iter().collect(),
+            },
         },
         // Legacy JSON-RPC batch: drop blocked entries, forward the rest.
         // Blocked replies are sent as individual messages.
@@ -87,7 +93,9 @@ fn check_message(fw: &Firewall, msg: &Map<String, Value>) -> Check {
         .and_then(|p| p.get("name"))
         .and_then(Value::as_str)
         .unwrap_or("<unknown>");
-    let args = params.and_then(|p| p.get("arguments")).unwrap_or(&Value::Null);
+    let args = params
+        .and_then(|p| p.get("arguments"))
+        .unwrap_or(&Value::Null);
     let ev = adapter::tool_call(&fw.actor, Protocol::Mcp, tool, args);
     let d = fw.check(&ev);
     if d.verdict != Verdict::Block {
@@ -124,7 +132,10 @@ fn strip_newline(buf: &mut Vec<u8>) {
 
 /// Run the proxy until the server exits. Returns the server's exit code.
 pub async fn run(fw: Arc<Firewall>, command: &[String]) -> Result<i32> {
-    let (prog, args) = command.split_first().context("missing MCP server command")?;
+    let (prog, args) = command
+        .split_first()
+        .context("missing MCP server command")?;
+    let mut signals = TerminationSignals::install();
     let mut child = Command::new(prog)
         .args(args)
         .stdin(Stdio::piped())
@@ -185,7 +196,9 @@ pub async fn run(fw: Arc<Firewall>, command: &[String]) -> Result<i32> {
                     }
                     if let Some(mut fwd) = outcome.forward {
                         fwd.push(b'\n');
-                        if child_in.write_all(&fwd).await.is_err() || child_in.flush().await.is_err() {
+                        if child_in.write_all(&fwd).await.is_err()
+                            || child_in.flush().await.is_err()
+                        {
                             break;
                         }
                     }
@@ -195,12 +208,75 @@ pub async fn run(fw: Arc<Firewall>, command: &[String]) -> Result<i32> {
         // Dropping child_in closes the server's stdin (EOF) so it can exit.
     });
 
-    let status = child.wait().await.context("waiting for MCP server")?;
+    // If we are told to stop, stop the server too: a signal would otherwise
+    // kill this process without running `kill_on_drop`, orphaning the server.
+    let code = tokio::select! {
+        status = child.wait() => exit_code(status.context("waiting for MCP server")?),
+        sig = signals.recv() => {
+            let _ = child.start_kill();
+            let _ = child.wait().await;
+            c2s.abort();
+            s2c.abort();
+            return Ok(128 + sig);
+        }
+    };
     let _ = s2c.await; // drain remaining server output
     c2s.abort(); // client may still hold stdin open
     let _ = c2s.await;
     let _ = writer.await;
-    Ok(exit_code(status))
+    Ok(code)
+}
+
+/// SIGINT/SIGTERM/SIGHUP (Ctrl-C on Windows) handlers, installed eagerly so a
+/// signal arriving right after the server starts is never missed.
+struct TerminationSignals {
+    #[cfg(unix)]
+    streams: Option<[tokio::signal::unix::Signal; 3]>,
+}
+
+impl TerminationSignals {
+    fn install() -> Self {
+        #[cfg(unix)]
+        {
+            use tokio::signal::unix::{SignalKind, signal};
+            let streams = match (
+                signal(SignalKind::interrupt()),
+                signal(SignalKind::terminate()),
+                signal(SignalKind::hangup()),
+            ) {
+                (Ok(a), Ok(b), Ok(c)) => Some([a, b, c]),
+                _ => None,
+            };
+            Self { streams }
+        }
+        #[cfg(not(unix))]
+        {
+            Self {}
+        }
+    }
+
+    /// Signal number of the first termination signal; pending forever if
+    /// handlers could not be installed.
+    async fn recv(&mut self) -> i32 {
+        #[cfg(unix)]
+        {
+            let Some([int, term, hup]) = self.streams.as_mut() else {
+                return std::future::pending().await;
+            };
+            tokio::select! {
+                _ = int.recv() => 2,
+                _ = term.recv() => 15,
+                _ = hup.recv() => 1,
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            match tokio::signal::ctrl_c().await {
+                Ok(()) => 2,
+                Err(_) => std::future::pending().await,
+            }
+        }
+    }
 }
 
 pub(crate) fn exit_code(status: std::process::ExitStatus) -> i32 {
@@ -240,7 +316,12 @@ mod tests {
         let v: Value = serde_json::from_slice(&o.replies[0]).unwrap();
         assert_eq!(v["id"], 7);
         assert_eq!(v["result"]["isError"], true);
-        assert!(v["result"]["content"][0]["text"].as_str().unwrap().contains("sql.drop"));
+        assert!(
+            v["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("sql.drop")
+        );
     }
 
     #[test]
@@ -259,7 +340,10 @@ mod tests {
             r#"{"jsonrpc":"2.0","id":3,"result":{}}"#,
             r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"ls","arguments":{"path":"."}}}"#,
         ] {
-            assert!(is_passthrough(&handle_client_line(&f, line.as_bytes()), line.as_bytes()), "{line}");
+            assert!(
+                is_passthrough(&handle_client_line(&f, line.as_bytes()), line.as_bytes()),
+                "{line}"
+            );
         }
     }
 
@@ -267,7 +351,13 @@ mod tests {
     fn blocked_notification_is_dropped_without_reply() {
         let line = r#"{"jsonrpc":"2.0","method":"tools/call","params":{"name":"q","arguments":{"sql":"DROP TABLE x"}}}"#;
         let o = handle_client_line(&fw(Mode::Enforce), line.as_bytes());
-        assert_eq!(o, Outcome { forward: None, replies: vec![] });
+        assert_eq!(
+            o,
+            Outcome {
+                forward: None,
+                replies: vec![]
+            }
+        );
     }
 
     #[test]

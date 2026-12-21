@@ -56,7 +56,11 @@ pub struct Decision {
 
 impl Decision {
     pub fn allow() -> Self {
-        Self { verdict: Verdict::Allow, matched_rule: None, rule_description: None }
+        Self {
+            verdict: Verdict::Allow,
+            matched_rule: None,
+            rule_description: None,
+        }
     }
 }
 

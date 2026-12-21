@@ -4,6 +4,22 @@ The open-source data plane of **Cygularity**, the AI Action Firewall. It runs on
 
 **Privacy:** raw prompts, query results, secrets and code never leave your machine. The only thing ever recorded or (in a later release) sent to the cloud is a sanitized event: a structural summary such as `DELETE users` or `curl | bash`, plus a workspace-salted SHA-256 hash of the full target.
 
+## Install
+
+```bash
+npm install -g @cygularity/proxy           # macOS, Linux, Windows (or: npx -y @cygularity/proxy ...)
+brew install cygularity/tap/cygularity     # macOS, Linux
+docker pull cygularity/proxy               # linux/amd64, linux/arm64
+```
+
+Prebuilt archives and `SHA256SUMS` for every platform are attached to each [GitHub Release](https://github.com/cygularity/cygularity-proxy/releases). All channels ship the same binaries. Linux builds are fully static (musl) and run on any distribution.
+
+**Docker.** The image is distroless and runs as a non-root user. You can run it directly (`docker run --rm -i cygularity/proxy --mode enforce hook`), or copy the binary into your own image so it can wrap MCP servers that live there:
+
+```dockerfile
+COPY --from=cygularity/proxy:0.1 /usr/local/bin/cygularity /usr/local/bin/cygularity
+```
+
 ## Modes
 
 | Mode | Behaviour |
@@ -85,6 +101,8 @@ With an API key the proxy makes two kinds of outbound HTTPS call. It never liste
 | `secret.env_file`, `secret.private_key`, `secret.aws_access_key`, `secret.github_token`, `secret.stripe_live_key`, `secret.cygularity_key` | block |
 
 ## Development
+
+Releases are tag-driven; see [RELEASING.md](RELEASING.md).
 
 ```bash
 cargo test                 # unit + end-to-end tests (includes malformed JSON-RPC fuzzing)

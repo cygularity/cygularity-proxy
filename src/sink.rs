@@ -23,7 +23,11 @@ impl EventSink for StderrSink {
         if s.verdict == Verdict::Allow {
             return;
         }
-        let tag = if s.verdict == Verdict::Block { "BLOCK" } else { "FLAG" };
+        let tag = if s.verdict == Verdict::Block {
+            "BLOCK"
+        } else {
+            "FLAG"
+        };
         eprintln!(
             "[cygularity] {tag} rule={} action={} summary=\"{}\" mode={:?}",
             s.matched_rule.as_deref().unwrap_or("-"),
@@ -46,7 +50,11 @@ pub struct JsonlFileSink {
 impl JsonlFileSink {
     pub fn open(path: &Path, max_bytes: Option<u64>) -> std::io::Result<Self> {
         let file = open_append_private(path)?;
-        Ok(Self { path: path.to_path_buf(), file: Mutex::new(file), max_bytes })
+        Ok(Self {
+            path: path.to_path_buf(),
+            file: Mutex::new(file),
+            max_bytes,
+        })
     }
 
     pub fn path(&self) -> &Path {
@@ -56,7 +64,9 @@ impl JsonlFileSink {
 
 impl EventSink for JsonlFileSink {
     fn emit(&self, ev: &SanitizedEvent) {
-        let Ok(mut line) = serde_json::to_vec(ev) else { return };
+        let Ok(mut line) = serde_json::to_vec(ev) else {
+            return;
+        };
         line.push(b'\n');
         let Ok(mut f) = self.file.lock() else { return };
         if let Some(max) = self.max_bytes {

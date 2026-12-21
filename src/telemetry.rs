@@ -41,7 +41,13 @@ pub fn spool_sink(cache: &Cache) -> Option<JsonlFileSink> {
 
 pub fn channel(cache: Option<&Cache>) -> (ChannelSink, mpsc::Receiver<SanitizedEvent>) {
     let (tx, rx) = mpsc::channel(CHANNEL_CAPACITY);
-    (ChannelSink { tx, overflow: cache.and_then(spool_sink) }, rx)
+    (
+        ChannelSink {
+            tx,
+            overflow: cache.and_then(spool_sink),
+        },
+        rx,
+    )
 }
 
 fn spool_events(cache: Option<&Cache>, events: &[SanitizedEvent]) {

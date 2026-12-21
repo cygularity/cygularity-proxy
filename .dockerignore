@@ -1,0 +1,6 @@
+target
+.git
+**/node_modules
+dist/archives
+dist/npm
+dist/bin

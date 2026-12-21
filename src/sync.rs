@@ -23,7 +23,10 @@ pub const SYNC_INTERVAL: Duration = Duration::from_secs(30);
 #[derive(Debug, PartialEq, Eq)]
 pub enum SyncOutcome {
     Unchanged,
-    Updated { version: u64, rule_errors: Vec<String> },
+    Updated {
+        version: u64,
+        rule_errors: Vec<String>,
+    },
 }
 
 /// Apply the cached bundle at startup if it still verifies. No network.
@@ -61,7 +64,10 @@ pub async fn sync_once(
     let bundle = keys.verify(&signed)?;
     if let Some(cur) = current {
         if bundle.version < cur {
-            bail!("rejected policy version {} older than applied {cur} (rollback)", bundle.version);
+            bail!(
+                "rejected policy version {} older than applied {cur} (rollback)",
+                bundle.version
+            );
         }
         if bundle.version == cur {
             return Ok(SyncOutcome::Unchanged);
@@ -72,7 +78,10 @@ pub async fn sync_once(
         eprintln!("[cygularity] warning: could not cache policy: {e}");
     }
     let rule_errors = fw.apply_bundle(bundle);
-    Ok(SyncOutcome::Updated { version, rule_errors })
+    Ok(SyncOutcome::Updated {
+        version,
+        rule_errors,
+    })
 }
 
 /// Long-running background work for the MCP proxy: policy sync every 30s
@@ -110,7 +119,10 @@ impl Background {
                     _ = &mut stop_sync_rx => break,
                 }
                 match sync_once(&fw, &client, &cache, &keys).await {
-                    Ok(SyncOutcome::Updated { version, rule_errors }) => {
+                    Ok(SyncOutcome::Updated {
+                        version,
+                        rule_errors,
+                    }) => {
                         last_err = None;
                         eprintln!("[cygularity] applied policy version {version}");
                         for e in rule_errors {
@@ -122,7 +134,9 @@ impl Background {
                         // Log each distinct failure once, not every 30s.
                         let msg = format!("{e:#}");
                         if last_err.as_deref() != Some(msg.as_str()) {
-                            eprintln!("[cygularity] policy sync unavailable, using current rules: {msg}");
+                            eprintln!(
+                                "[cygularity] policy sync unavailable, using current rules: {msg}"
+                            );
                             last_err = Some(msg);
                         }
                     }
@@ -130,7 +144,10 @@ impl Background {
                 telemetry::flush_spool(&client, &cache).await;
             }
         });
-        Self { stop: vec![stop_sync, stop_tel], tasks: vec![sync, tel] }
+        Self {
+            stop: vec![stop_sync, stop_tel],
+            tasks: vec![sync, tel],
+        }
     }
 
     /// Stop both tasks, giving telemetry a brief chance to upload or spool.
@@ -152,7 +169,9 @@ pub fn spawn_background_sync(cache: &Cache, api_key: &str, api_url: &str) {
     if !cache.claim_sync_slot(SYNC_INTERVAL) {
         return;
     }
-    let Ok(exe) = std::env::current_exe() else { return };
+    let Ok(exe) = std::env::current_exe() else {
+        return;
+    };
     let _ = std::process::Command::new(exe)
         .args(["sync", "--quiet"])
         .env("CYGULARITY_API_KEY", api_key)

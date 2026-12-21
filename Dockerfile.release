@@ -1,0 +1,15 @@
+# syntax=docker/dockerfile:1
+# Multi-arch image from prebuilt static (musl) release binaries:
+#   dist/docker/amd64/cygularity, dist/docker/arm64/cygularity
+FROM gcr.io/distroless/static-debian12:nonroot
+ARG TARGETARCH
+ARG VERSION=dev
+LABEL org.opencontainers.image.title="cygularity-proxy" \
+      org.opencontainers.image.description="Cygularity AI Action Firewall: local proxy for MCP tool calls and CLI agent actions" \
+      org.opencontainers.image.source="https://github.com/cygularity/cygularity-proxy" \
+      org.opencontainers.image.licenses="MIT" \
+      org.opencontainers.image.version="${VERSION}"
+COPY --chmod=0755 dist/docker/${TARGETARCH}/cygularity /usr/local/bin/cygularity
+USER nonroot
+ENTRYPOINT ["/usr/local/bin/cygularity"]
+CMD ["--help"]
