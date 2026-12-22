@@ -41,6 +41,9 @@ cygularity exec -- git push --force
 # Claude Code PreToolUse hook (reads hook JSON on stdin, prints a deny decision when blocked)
 cygularity --mode enforce hook
 
+# Run any program behind a local HTTP proxy (see "HTTP traffic" below)
+cygularity http -- python agent.py
+
 # Fetch the latest workspace policy and upload spooled telemetry once
 cygularity sync
 
@@ -106,13 +109,32 @@ accidental damage and naive edits. It does not prove that nobody rewrote the who
 recomputed every hash; that needs external signed checkpoints, which are not built yet. Entries removed
 from the end are only detected with `--expect-head`, using a head obtained independently of the file.
 
+## HTTP traffic
+
+`cygularity http -- <command>` covers agents and scripts that call APIs directly (Python `requests`/`urllib`/`httpx`, Node `fetch`, curl, Go) instead of through MCP or a shell hook:
+
+- It starts a proxy on `127.0.0.1` on a random port, sets `HTTP_PROXY`/`HTTPS_PROXY` (both spellings) for that command only, and stops when the command exits. Nothing global changes, and no port is left open. This loopback listener is the proxy's only listening socket, and it exists only while the command runs.
+- **Plain HTTP:** method, host and path are checked. Secret rules also see the request headers locally, so a token sent over plain HTTP is caught. The event records `GET api.example.com/v1/users/{id}`: IDs, tokens and emails in the path become `{id}`, and query strings, headers and bodies are never sent.
+- **HTTPS:** handled as a `CONNECT` tunnel and **not decrypted**. Only the destination is known and recorded (`CONNECT api.stripe.com:443`).
+- **Blocking:** a blocked request gets `403` with the rule id in the body and in the `X-Cygularity-Rule` header. A blocked tunnel is never opened.
+- **Host rules:** `{"type":"host","hosts":[...]}` (denylist) and `{"type":"host_not_in","hosts":[...]}` (allowlist), with patterns `example.com`, `*.example.com` (subdomains, not the apex), `*` and `<public-ip>`. They apply only to HTTP events. Workspace host rules arrive in the signed bundle like any other rule.
+- **Telemetry volume:** allowed requests with the same summary are recorded at most once a minute; flagged and blocked ones are always recorded.
+
+Limits (by design, phase 1):
+
+- Only programs that honour proxy environment variables are covered. The wrapper sets `NODE_USE_ENV_PROXY=1` for Node's built-in `fetch` (Node 24+); older Node versions and code that disables proxies or opens raw sockets are not covered.
+- Loopback destinations (`localhost`, `127.0.0.1`, `::1`) bypass the proxy so local services keep working. Existing `NO_PROXY` entries are kept.
+- HTTPS contents (path, headers, body) are not visible without TLS interception, which is not implemented.
+- WebSocket upgrades over plain `http://` are not supported; over HTTPS they pass through the tunnel.
+- It records what cooperating programs do. A program can unset the variables and go around it.
+
 ## Cloud sync and telemetry
 
-With an API key the proxy makes two kinds of outbound HTTPS call. It never listens on a port.
+With an API key the proxy makes two kinds of outbound HTTPS call. The cloud never connects to the proxy; the only listening socket is the loopback-only proxy of `cygularity http`, which exists only while its command runs.
 
 - **Policy sync** (`GET /v1/policies/sync`, every 30s): the response is a bundle signed with Ed25519. The proxy applies it only if the signature verifies against a trusted key and the version is not older than the one it already has. Verified bundles are cached, so the proxy keeps enforcing them offline. If anything fails (network, auth, signature, parsing), the current rules stay in place.
 - **Telemetry** (`POST /v1/telemetry/events`): only sanitized events are sent, every 3s or 20 events. While the control plane is unreachable, events are kept in a size-capped local spool and uploaded later.
-- `mcp` does both in the background. `exec` and `hook` never touch the network on the hot path. They use the cached policy and spool events, and at most every 30s they start a detached `cygularity sync`.
+- `mcp` and `http` do both in the background. `exec` and `hook` never touch the network on the hot path. They use the cached policy and spool events, and at most every 30s they start a detached `cygularity sync`.
 - The API key is sent only over HTTPS (plain HTTP is allowed for `localhost` only), and redirects are never followed.
 
 ## Extension points
@@ -130,6 +152,7 @@ With an API key the proxy makes two kinds of outbound HTTPS call. It never liste
 | `shell.rm_rf_root`, `shell.pipe_to_shell`, `shell.git_force_push`, `shell.disk_destroy` | block |
 | `shell.chmod_world_writable` | alert |
 | `secret.env_file`, `secret.private_key`, `secret.aws_access_key`, `secret.github_token`, `secret.stripe_live_key`, `secret.cygularity_key` | block |
+| `http.public_ip` (a public IP address instead of a hostname), `http.paste_or_tunnel` (paste, file-drop, request-bin and tunnel services) | alert |
 
 ## Development
 

@@ -20,6 +20,26 @@ pub enum PolicyResponse {
     Bundle(SignedBundle),
 }
 
+/// Why a telemetry upload failed.
+#[derive(Debug)]
+pub enum UploadError {
+    /// The control plane refused the batch itself (HTTP 400, 413 or 422), for
+    /// example a field value an older backend does not know. Sending the same
+    /// batch again cannot succeed.
+    Rejected(u16),
+    /// Network, auth or server trouble: worth retrying later.
+    Transient(anyhow::Error),
+}
+
+impl std::fmt::Display for UploadError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Rejected(s) => write!(f, "telemetry rejected with HTTP {s}"),
+            Self::Transient(e) => write!(f, "{e:#}"),
+        }
+    }
+}
+
 #[derive(Serialize)]
 struct EventBatch<'a> {
     events: &'a [SanitizedEvent],
@@ -113,24 +133,32 @@ impl CloudClient {
         Ok(PolicyResponse::Bundle(b))
     }
 
-    pub async fn post_events(&self, events: &[SanitizedEvent]) -> Result<()> {
+    pub async fn post_events(&self, events: &[SanitizedEvent]) -> Result<(), UploadError> {
         if events.is_empty() {
             return Ok(());
         }
+        let url = self.url(TELEMETRY_PATH).map_err(UploadError::Transient)?;
         let resp = self
             .http
-            .post(self.url(TELEMETRY_PATH)?)
+            .post(url)
             .json(&EventBatch { events })
             .send()
             .await
-            .context("telemetry request failed")?;
-        if !resp.status().is_success() {
-            bail!(
-                "telemetry upload failed with HTTP {}",
-                resp.status().as_u16()
-            );
+            .context("telemetry request failed")
+            .map_err(UploadError::Transient)?;
+        let status = resp.status();
+        if status.is_success() {
+            return Ok(());
         }
-        Ok(())
+        match status {
+            StatusCode::BAD_REQUEST
+            | StatusCode::PAYLOAD_TOO_LARGE
+            | StatusCode::UNPROCESSABLE_ENTITY => Err(UploadError::Rejected(status.as_u16())),
+            _ => Err(UploadError::Transient(anyhow::anyhow!(
+                "telemetry upload failed with HTTP {}",
+                status.as_u16()
+            ))),
+        }
     }
 }
 

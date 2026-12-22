@@ -1,6 +1,7 @@
 //! Unified, protocol-agnostic action model.
 //!
-//! Every intercepted action (MCP `tools/call`, CLI `exec`, agent hook) is
+//! Every intercepted action (MCP `tools/call`, CLI `exec`, agent hook, HTTP
+//! request through `cygularity http`) is
 //! normalized into an [`ActionEvent`]. The raw event is **local only**: it
 //! deliberately does not implement `Serialize`, so it cannot accidentally be
 //! sent anywhere. Only [`SanitizedEvent`] is serializable and may leave the
@@ -20,6 +21,8 @@ pub enum Protocol {
     Exec,
     /// Agent-native hook (e.g. Claude Code `PreToolUse`).
     Hook,
+    /// HTTP request or HTTPS `CONNECT` through the local `cygularity http` proxy.
+    Http,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -44,6 +47,11 @@ pub struct ActionEvent {
     pub target: String,
     /// Structural summary computed by the adapter (no literal values).
     pub summary: String,
+    /// Normalized destination host, for `host` rules (HTTP only).
+    pub host: Option<String>,
+    /// Extra text rules may match but which is neither hashed nor sent, such
+    /// as HTTP request headers. Empty for most protocols.
+    pub context: String,
 }
 
 /// Outcome of policy evaluation.

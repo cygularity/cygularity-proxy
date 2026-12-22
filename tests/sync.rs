@@ -422,3 +422,36 @@ async fn oversized_chunked_policy_response_is_rejected() {
     let err = client.fetch_policy(None).await.unwrap_err();
     assert!(format!("{err:#}").contains("too large"), "{err:#}");
 }
+
+/// An older control plane that refuses one event (e.g. a protocol it does not
+/// know yet) must not wedge the spool: only the refused event is dropped.
+#[tokio::test]
+async fn refused_events_are_dropped_without_blocking_the_spool() {
+    struct RefuseHttp;
+    impl wiremock::Respond for RefuseHttp {
+        fn respond(&self, req: &wiremock::Request) -> ResponseTemplate {
+            let body: Value = serde_json::from_slice(&req.body).unwrap();
+            let bad = body["events"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|e| e["summary"].as_str().is_some_and(|s| s.starts_with("rm")));
+            ResponseTemplate::new(if bad { 422 } else { 202 })
+        }
+    }
+    let base = tmpdir("refused");
+    let cache = Cache::in_base(&base, KEY).unwrap();
+    let fw = Firewall::new(None, "t").with_sink(Box::new(telemetry::spool_sink(&cache).unwrap()));
+    for i in 0..5 {
+        shell_ev(&fw, if i == 2 { "rm -rf /" } else { "git status" });
+    }
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(RefuseHttp)
+        .mount(&server)
+        .await;
+    let client = CloudClient::new(&server.uri(), KEY, "p").unwrap();
+    assert_eq!(telemetry::flush_spool(&client, &cache).await, 4);
+    assert_eq!(cache.spool_len(), 0, "refused event must not be re-spooled");
+    let _ = std::fs::remove_dir_all(&base);
+}

@@ -42,6 +42,8 @@ pub fn tool_call(actor: &str, protocol: Protocol, tool: &str, args: &Value) -> A
         action: tool.to_string(),
         target: flat.join("\n"),
         summary,
+        host: None,
+        context: String::new(),
     }
 }
 
@@ -53,6 +55,8 @@ pub fn shell_command(actor: &str, protocol: Protocol, action: &str, command: &st
         action: action.to_string(),
         target: command.to_string(),
         summary: shell_summary(command),
+        host: None,
+        context: String::new(),
     }
 }
 

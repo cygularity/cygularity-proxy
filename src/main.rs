@@ -84,6 +84,16 @@ enum Cmd {
     },
     /// Agent PreToolUse hook: reads hook JSON on stdin.
     Hook,
+    /// Run a command behind a local HTTP proxy: cygularity http -- <command...>
+    ///
+    /// The command gets HTTP(S)_PROXY pointing at a proxy on 127.0.0.1 that
+    /// lives only as long as the command. Plain HTTP is inspected by method,
+    /// host and path; HTTPS is checked by destination host only (no TLS
+    /// interception). Loopback destinations bypass the proxy.
+    Http {
+        #[arg(last = true, required = true)]
+        command: Vec<String>,
+    },
     /// Fetch the latest policy and upload spooled telemetry once.
     Sync {
         #[arg(long)]
@@ -199,7 +209,19 @@ fn run(cli: Cli) -> Result<i32> {
         }
         Cmd::Mcp { command } => {
             let rt = tokio::runtime::Runtime::new().context("starting runtime")?;
-            rt.block_on(run_mcp(fw.with_sink(Box::new(StderrSink)), &ctx, &command))
+            rt.block_on(run_long_lived(
+                fw.with_sink(Box::new(StderrSink)),
+                &ctx,
+                |fw| cygularity::mcp::run(fw, &command),
+            ))
+        }
+        Cmd::Http { command } => {
+            let rt = tokio::runtime::Runtime::new().context("starting runtime")?;
+            rt.block_on(run_long_lived(
+                fw.with_sink(Box::new(StderrSink)),
+                &ctx,
+                |fw| cygularity::http::run(fw, &command),
+            ))
         }
         Cmd::Sync { quiet } => {
             let rt = tokio::runtime::Runtime::new().context("starting runtime")?;
@@ -228,7 +250,13 @@ fn short_lived(mut fw: Firewall, ctx: &Ctx) -> Firewall {
     fw
 }
 
-async fn run_mcp(mut fw: Firewall, ctx: &Ctx, command: &[String]) -> Result<i32> {
+/// `mcp` / `http`: long-running modes with live policy sync and batched
+/// telemetry in the background (when an API key is configured).
+async fn run_long_lived<F, Fut>(mut fw: Firewall, ctx: &Ctx, run: F) -> Result<i32>
+where
+    F: FnOnce(Arc<Firewall>) -> Fut,
+    Fut: std::future::Future<Output = Result<i32>>,
+{
     let client = match ctx.client() {
         Ok(c) => c,
         Err(e) => {
@@ -249,11 +277,11 @@ async fn run_mcp(mut fw: Firewall, ctx: &Ctx, command: &[String]) -> Result<i32>
                 ctx.keys.clone(),
                 rx,
             );
-            let code = cygularity::mcp::run(fw, command).await;
+            let code = run(fw).await;
             background.stop().await;
             code
         }
-        _ => cygularity::mcp::run(Arc::new(fw), command).await,
+        _ => run(Arc::new(fw)).await,
     }
 }
 

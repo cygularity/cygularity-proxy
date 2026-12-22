@@ -442,6 +442,91 @@ fn re(p: &str) -> Regex {
     Regex::new(p).expect("built-in regex must compile")
 }
 
+// ---------------------------------------------------------------------------
+// HTTP
+
+/// Path segments kept in a summary; deeper paths end in `/…`.
+const MAX_PATH_SEGMENTS: usize = 6;
+const MAX_HOST: usize = 253;
+
+/// Lowercase host without brackets, userinfo or trailing dot, clamped to a
+/// hostname charset. `None` if nothing usable remains.
+pub fn normalize_host(host: &str) -> Option<String> {
+    let h = host.rsplit('@').next().unwrap_or(host);
+    let h = h.trim().trim_start_matches('[').trim_end_matches(']');
+    let h = h.trim_end_matches('.').to_ascii_lowercase();
+    if h.is_empty()
+        || h.len() > MAX_HOST
+        || !h
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "-.:_".contains(c))
+    {
+        return None;
+    }
+    Some(h)
+}
+
+/// Replace path segments that look like values (ids, UUIDs, hashes, tokens,
+/// emails, encoded data) with `{id}`. Words such as `v1`, `customers` or
+/// `charges` are kept: like table names in SQL summaries, they describe the
+/// shape of the request. Query strings and fragments are always dropped.
+pub fn path_template(path: &str) -> String {
+    let path = path.split(['?', '#']).next().unwrap_or("");
+    let segs: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
+    if segs.is_empty() {
+        return "/".to_string();
+    }
+    let mut out = String::new();
+    for seg in segs.iter().take(MAX_PATH_SEGMENTS) {
+        out.push('/');
+        if looks_structural(seg) {
+            out.push_str(seg);
+        } else {
+            out.push_str("{id}");
+        }
+    }
+    if segs.len() > MAX_PATH_SEGMENTS {
+        out.push_str("/…");
+    }
+    out
+}
+
+fn looks_structural(seg: &str) -> bool {
+    let len = seg.len();
+    let digits = seg.chars().filter(|c| c.is_ascii_digit()).count();
+    let first_alpha = seg.chars().next().is_some_and(|c| c.is_ascii_alphabetic());
+    let charset_ok = seg
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c));
+    let hexish = len >= 12 && seg.chars().all(|c| c.is_ascii_hexdigit() || c == '-');
+    first_alpha && charset_ok && len <= 32 && digits <= 2 && !hexish
+}
+
+/// `GET api.example.com/v1/customers/{id}`; the port is kept only when it is
+/// not the scheme default.
+pub fn http_summary(
+    method: &str,
+    host: &str,
+    port: Option<u16>,
+    default_port: u16,
+    path: &str,
+) -> String {
+    format!(
+        "{} {}{}{}",
+        clamp_identifier(method),
+        host,
+        port.filter(|p| *p != default_port)
+            .map(|p| format!(":{p}"))
+            .unwrap_or_default(),
+        path_template(path)
+    )
+}
+
+/// `CONNECT api.example.com:443` (HTTPS tunnels: only the destination is known).
+pub fn connect_summary(host: &str, port: u16) -> String {
+    format!("CONNECT {host}:{port}")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -566,5 +651,56 @@ mod tests {
         assert_eq!(clamp_identifier("a b\nc"), "a_b_c");
         assert_eq!(clamp_identifier(&"x".repeat(500)).len(), 64);
         assert_eq!(clamp_identifier(""), "_");
+    }
+    #[test]
+    fn path_templates_drop_values() {
+        assert_eq!(
+            path_template("/v1/customers/cus_9s6XKzkNRiz8i3?expand=x"),
+            "/v1/customers/{id}"
+        );
+        assert_eq!(
+            path_template("/users/42/orders/7"),
+            "/users/{id}/orders/{id}"
+        );
+        assert_eq!(
+            path_template("/files/3f2504e0-4f89-11d3-9a0c-0305e82c3301"),
+            "/files/{id}"
+        );
+        assert_eq!(path_template("/u/alice@acme.com"), "/u/{id}");
+        assert_eq!(path_template("/blob/deadbeefcafebabe1234"), "/blob/{id}");
+        assert_eq!(path_template("/a%20b/x"), "/{id}/x");
+        assert_eq!(path_template(""), "/");
+        assert_eq!(path_template("/?token=secret"), "/");
+        assert_eq!(path_template("/a/b/c/d/e/f/g/h"), "/a/b/c/d/e/f/…");
+        assert_eq!(path_template("/v1/charges"), "/v1/charges");
+    }
+
+    #[test]
+    fn http_summaries_have_no_query_or_userinfo() {
+        assert_eq!(
+            http_summary(
+                "POST",
+                "api.stripe.com",
+                Some(443),
+                443,
+                "/v1/charges?amount=100"
+            ),
+            "POST api.stripe.com/v1/charges"
+        );
+        assert_eq!(
+            http_summary("GET", "127.0.0.1", Some(8080), 80, "/x"),
+            "GET 127.0.0.1:8080/x"
+        );
+        assert_eq!(
+            connect_summary("api.github.com", 443),
+            "CONNECT api.github.com:443"
+        );
+        assert_eq!(
+            normalize_host("user:pw@Example.COM."),
+            Some("example.com".into())
+        );
+        assert_eq!(normalize_host("[::1]"), Some("::1".into()));
+        assert_eq!(normalize_host("bad host"), None);
+        assert_eq!(normalize_host(""), None);
     }
 }

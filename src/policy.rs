@@ -52,6 +52,106 @@ pub struct Finding {
 enum Matcher {
     Regex(Regex),
     StatementUnless { pat: Regex, unless: Regex },
+    Host(HostSet),
+    HostNotIn(HostSet),
+}
+
+/// Upper bounds for host lists arriving in (possibly remote) rules.
+const MAX_HOST_PATTERNS: usize = 1000;
+const MAX_HOST_PATTERN_LEN: usize = 253;
+
+/// Compiled host patterns: exact names, `*.suffix` wildcards, `*`, `<public-ip>`.
+#[derive(Debug, Default)]
+struct HostSet {
+    exact: std::collections::HashSet<String>,
+    /// Stored with the leading dot: `*.example.com` → `.example.com`.
+    suffixes: Vec<String>,
+    any: bool,
+    public_ip: bool,
+}
+
+impl HostSet {
+    fn compile(patterns: &[String]) -> Result<Self, String> {
+        if patterns.is_empty() || patterns.len() > MAX_HOST_PATTERNS {
+            return Err(format!(
+                "host list must have 1 to {MAX_HOST_PATTERNS} entries"
+            ));
+        }
+        let mut set = Self::default();
+        for raw in patterns {
+            let trimmed = raw.trim().to_ascii_lowercase();
+            // Only a literal "*" means any host; "*." must not collapse into it.
+            if trimmed == "*" {
+                set.any = true;
+                continue;
+            }
+            let p = trimmed.trim_end_matches('.').to_string();
+            let valid_name = |s: &str| {
+                !s.is_empty()
+                    && s.len() <= MAX_HOST_PATTERN_LEN
+                    && s.chars()
+                        .all(|c| c.is_ascii_alphanumeric() || "-.:_".contains(c))
+                    && !s.starts_with('.')
+                    && !s.contains("..")
+            };
+            match p.as_str() {
+                "<public-ip>" => set.public_ip = true,
+                _ => {
+                    if let Some(rest) = p.strip_prefix("*.") {
+                        if !valid_name(rest) {
+                            return Err(format!("invalid host pattern {raw:?}"));
+                        }
+                        set.suffixes.push(format!(".{rest}"));
+                    } else if valid_name(&p) {
+                        set.exact.insert(p);
+                    } else {
+                        return Err(format!("invalid host pattern {raw:?}"));
+                    }
+                }
+            }
+        }
+        Ok(set)
+    }
+
+    fn contains(&self, host: &str) -> bool {
+        self.any
+            || self.exact.contains(host)
+            || self.suffixes.iter().any(|s| host.ends_with(s.as_str()))
+            || (self.public_ip && is_public_ip(host))
+    }
+}
+
+/// A literal IP address that is routable on the public internet.
+fn is_public_ip(host: &str) -> bool {
+    use std::net::IpAddr;
+    let v4_public = |v4: std::net::Ipv4Addr| {
+        let o = v4.octets();
+        !(v4.is_private()
+            || v4.is_loopback()
+            || v4.is_link_local()
+            || v4.is_unspecified()
+            || v4.is_broadcast()
+            || v4.is_documentation()
+            || o[0] == 0
+            || (o[0] == 100 && (o[1] & 0xc0) == 64) // 100.64.0.0/10 shared address space
+            || o[0] >= 224) // multicast and reserved
+    };
+    match host.parse::<IpAddr>() {
+        Ok(IpAddr::V4(v4)) => v4_public(v4),
+        Ok(IpAddr::V6(v6)) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return v4_public(v4);
+            }
+            let seg0 = v6.segments()[0];
+            !(v6.is_loopback()
+                || v6.is_unspecified()
+                || v6.is_multicast()
+                || (seg0 & 0xfe00) == 0xfc00 // unique local
+                || (seg0 & 0xffc0) == 0xfe80 // link-local
+                || seg0 == 0x2001 && v6.segments()[1] == 0x0db8) // documentation
+        }
+        Err(_) => false,
+    }
 }
 
 #[derive(Debug)]
@@ -70,13 +170,16 @@ fn compile_regex(p: &str) -> Result<Regex, regex::Error> {
 }
 
 impl Rule {
-    pub fn compile(spec: &RuleSpec) -> Result<Self, regex::Error> {
+    pub fn compile(spec: &RuleSpec) -> Result<Self, String> {
+        let re = |p: &str| compile_regex(p).map_err(|e| e.to_string());
         let matcher = match &spec.matcher {
-            MatchSpec::Regex { pattern } => Matcher::Regex(compile_regex(pattern)?),
+            MatchSpec::Regex { pattern } => Matcher::Regex(re(pattern)?),
             MatchSpec::StatementUnless { pattern, unless } => Matcher::StatementUnless {
-                pat: compile_regex(pattern)?,
-                unless: compile_regex(unless)?,
+                pat: re(pattern)?,
+                unless: re(unless)?,
             },
+            MatchSpec::Host { hosts } => Matcher::Host(HostSet::compile(hosts)?),
+            MatchSpec::HostNotIn { hosts } => Matcher::HostNotIn(HostSet::compile(hosts)?),
         };
         Ok(Self {
             id: spec.id.clone(),
@@ -86,12 +189,20 @@ impl Rule {
         })
     }
 
-    fn matches(&self, target: &str) -> bool {
+    /// Regex rules see the target and the local-only context (e.g. HTTP
+    /// headers); statement rules see the target; host rules apply only to
+    /// events that have a host (HTTP).
+    fn matches(&self, ev: &ActionEvent) -> bool {
         match &self.matcher {
-            Matcher::Regex(r) => r.is_match(target),
-            Matcher::StatementUnless { pat, unless } => target
+            Matcher::Regex(r) => {
+                r.is_match(&ev.target) || (!ev.context.is_empty() && r.is_match(&ev.context))
+            }
+            Matcher::StatementUnless { pat, unless } => ev
+                .target
                 .split(';')
                 .any(|stmt| pat.is_match(stmt) && !unless.is_match(stmt)),
+            Matcher::Host(set) => ev.host.as_deref().is_some_and(|h| set.contains(h)),
+            Matcher::HostNotIn(set) => ev.host.as_deref().is_some_and(|h| !set.contains(h)),
         }
     }
 }
@@ -172,7 +283,7 @@ impl PolicyEngine {
             if best.is_some_and(|(e, _, _)| e >= rule.effect) {
                 continue;
             }
-            if rule.matches(&ev.target) {
+            if rule.matches(ev) {
                 best = Some((rule.effect, &rule.id, &rule.description));
                 if rule.effect == Effect::Block {
                     break;
@@ -218,7 +329,149 @@ mod tests {
             action: "exec".into(),
             target: target.into(),
             summary: String::new(),
+            host: None,
+            context: String::new(),
         }
+    }
+
+    fn http_ev(host: &str, target: &str, context: &str) -> ActionEvent {
+        ActionEvent {
+            actor: "t".into(),
+            protocol: Protocol::Http,
+            action: "GET".into(),
+            target: target.into(),
+            summary: String::new(),
+            host: Some(host.into()),
+            context: context.into(),
+        }
+    }
+
+    fn host_rule(id: &str, effect: Effect, not_in: bool, hosts: &[&str]) -> RuleSpec {
+        let hosts = hosts.iter().map(|h| h.to_string()).collect();
+        RuleSpec {
+            id: id.into(),
+            description: String::new(),
+            effect,
+            enabled: true,
+            matcher: if not_in {
+                MatchSpec::HostNotIn { hosts }
+            } else {
+                MatchSpec::Host { hosts }
+            },
+        }
+    }
+
+    #[test]
+    fn host_patterns_match_exact_wildcard_and_public_ip() {
+        let set = HostSet::compile(&[
+            "api.stripe.com".into(),
+            "*.GitHub.com".into(),
+            "<public-ip>".into(),
+        ])
+        .unwrap();
+        assert!(set.contains("api.stripe.com"));
+        assert!(!set.contains("stripe.com"));
+        assert!(set.contains("api.github.com") && set.contains("a.b.github.com"));
+        assert!(
+            !set.contains("github.com"),
+            "wildcard does not match the apex"
+        );
+        assert!(!set.contains("evilgithub.com"));
+        assert!(set.contains("8.8.8.8") && set.contains("2606:4700::1111"));
+        for private in [
+            "127.0.0.1",
+            "10.1.2.3",
+            "192.168.1.1",
+            "172.16.0.1",
+            "100.64.0.1",
+            "169.254.1.1",
+            "::1",
+            "fd00::1",
+            "fe80::1",
+            "::ffff:10.0.0.1",
+        ] {
+            assert!(!set.contains(private), "{private}");
+        }
+        assert!(HostSet::compile(&[]).is_err());
+        assert!(HostSet::compile(&["bad host".into()]).is_err());
+        assert!(HostSet::compile(&["*.".into()]).is_err());
+        assert!(HostSet::compile(&["a..b".into()]).is_err());
+        assert!(
+            HostSet::compile(&["*".into()])
+                .unwrap()
+                .contains("anything.example")
+        );
+    }
+
+    #[test]
+    fn host_rules_only_apply_to_http_and_allowlists_block_the_rest() {
+        let (e, errors) = PolicyEngine::with_overrides(
+            Mode::Enforce,
+            &[host_rule(
+                "team.allow",
+                Effect::Block,
+                true,
+                &["api.stripe.com", "*.github.com"],
+            )],
+        );
+        assert!(errors.is_empty());
+        let target = "GET http://x/";
+        assert_eq!(
+            e.evaluate(&http_ev("api.stripe.com", target, "")).verdict,
+            Verdict::Allow
+        );
+        assert_eq!(
+            e.evaluate(&http_ev("api.github.com", target, "")).verdict,
+            Verdict::Allow
+        );
+        let d = e.evaluate(&http_ev("exfil.example", target, ""));
+        assert_eq!(
+            (d.verdict, d.matched_rule.as_deref()),
+            (Verdict::Block, Some("team.allow"))
+        );
+        // Non-HTTP events have no host, so host rules never fire on them.
+        assert_eq!(e.evaluate(&ev("ls")).verdict, Verdict::Allow);
+    }
+
+    #[test]
+    fn baseline_flags_paste_sites_and_public_ips_but_never_blocks_them() {
+        let e = PolicyEngine::baseline(Mode::Enforce);
+        let d = e.evaluate(&http_ev(
+            "x.ngrok-free.app",
+            "CONNECT x.ngrok-free.app:443",
+            "",
+        ));
+        assert_eq!(
+            (d.verdict, d.matched_rule.as_deref()),
+            (Verdict::Flag, Some("http.paste_or_tunnel"))
+        );
+        let d = e.evaluate(&http_ev("203.0.113.9", "CONNECT 203.0.113.9:443", ""));
+        assert_eq!(d.verdict, Verdict::Allow, "documentation range is reserved");
+        let d = e.evaluate(&http_ev("1.1.1.1", "CONNECT 1.1.1.1:443", ""));
+        assert_eq!(
+            (d.verdict, d.matched_rule.as_deref()),
+            (Verdict::Flag, Some("http.public_ip"))
+        );
+        assert_eq!(
+            e.evaluate(&http_ev("api.stripe.com", "CONNECT api.stripe.com:443", ""))
+                .verdict,
+            Verdict::Allow
+        );
+    }
+
+    #[test]
+    fn secret_rules_see_http_headers_without_them_being_the_target() {
+        let e = PolicyEngine::baseline(Mode::Enforce);
+        let token = format!("ghp_{}", "a".repeat(36));
+        let d = e.evaluate(&http_ev(
+            "api.example.com",
+            "GET http://api.example.com/",
+            &format!("authorization: token {token}"),
+        ));
+        assert_eq!(
+            (d.verdict, d.matched_rule.as_deref()),
+            (Verdict::Block, Some("secret.github_token"))
+        );
     }
 
     fn rule_for(target: &str) -> Option<String> {

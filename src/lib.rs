@@ -13,6 +13,7 @@ pub mod cloud;
 pub mod event;
 pub mod exec;
 pub mod hook;
+pub mod http;
 pub mod ledger;
 pub mod mcp;
 pub mod policy;
@@ -128,11 +129,23 @@ impl Firewall {
 
     /// Evaluate an action and send the sanitized result to every sink.
     pub fn check(&self, ev: &ActionEvent) -> Decision {
+        self.check_with(ev, |_, _| true)
+    }
+
+    /// Like [`check`](Self::check), but sinks receive the event only when
+    /// `should_emit` returns true (used to sample repetitive allowed traffic).
+    pub fn check_with(
+        &self,
+        ev: &ActionEvent,
+        should_emit: impl FnOnce(&Decision, &SanitizedEvent) -> bool,
+    ) -> Decision {
         let engine = self.engine();
         let d = engine.evaluate_with(ev, &self.detectors);
         let s = SanitizedEvent::from_event(ev, &d, engine.mode(), &self.salt());
-        for sink in &self.sinks {
-            sink.emit(&s);
+        if should_emit(&d, &s) {
+            for sink in &self.sinks {
+                sink.emit(&s);
+            }
         }
         d
     }

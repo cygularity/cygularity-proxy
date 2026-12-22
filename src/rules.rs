@@ -34,6 +34,13 @@ pub enum MatchSpec {
     Regex { pattern: String },
     /// Some `;`-separated statement matches `pattern` but not `unless`.
     StatementUnless { pattern: String, unless: String },
+    /// HTTP only: the destination host matches one of `hosts` (a denylist).
+    /// Patterns: `example.com` (exact), `*.example.com` (any subdomain, not
+    /// the apex), `*` (any host) or `<public-ip>` (a literal IP address that
+    /// is not loopback, private, link-local or otherwise reserved).
+    Host { hosts: Vec<String> },
+    /// HTTP only: the destination host matches none of `hosts` (an allowlist).
+    HostNotIn { hosts: Vec<String> },
 }
 
 fn default_true() -> bool {
@@ -73,6 +80,18 @@ fn unless(id: &str, effect: Effect, description: &str, pattern: &str, unless: &s
         matcher: MatchSpec::StatementUnless {
             pattern: pattern.into(),
             unless: unless.into(),
+        },
+    }
+}
+
+fn hosts(id: &str, effect: Effect, description: &str, list: &[&str]) -> RuleSpec {
+    RuleSpec {
+        id: id.into(),
+        description: description.into(),
+        effect,
+        enabled: true,
+        matcher: MatchSpec::Host {
+            hosts: list.iter().map(|h| h.to_string()).collect(),
         },
     }
 }
@@ -118,6 +137,15 @@ pub fn baseline() -> Vec<RuleSpec> {
             r"\b(?:sk|rk)_live_[A-Za-z0-9]{16,}\b"),
         regex("secret.cygularity_key", Block, "Contains a Cygularity API key",
             r"\byg_(?:live|test)_[A-Za-z0-9]{8,}\b"),
+        // --- Network destinations (cygularity http) --------------------------
+        // Alert only: worth a look, never blocked by default.
+        hosts("http.public_ip", Alert, "Connects to a public IP address instead of a hostname",
+            &["<public-ip>"]),
+        hosts("http.paste_or_tunnel", Alert, "Sends traffic to a paste, file-drop, request-bin or tunnel service",
+            &["pastebin.com", "*.pastebin.com", "paste.ee", "hastebin.com", "termbin.com", "0x0.st",
+              "transfer.sh", "file.io", "webhook.site", "*.requestcatcher.com", "*.ngrok.io",
+              "*.ngrok-free.app", "*.ngrok.app", "*.trycloudflare.com", "*.loca.lt", "serveo.net",
+              "*.serveo.net"]),
     ]
 }
 
@@ -140,6 +168,25 @@ mod tests {
         );
         let back: RuleSpec = serde_json::from_str(&serde_json::to_string(&r).unwrap()).unwrap();
         assert_eq!(back, r);
+    }
+
+    #[test]
+    fn host_specs_roundtrip() {
+        let json = r#"{"id":"t.allow","effect":"block","match":{"type":"host_not_in","hosts":["api.stripe.com","*.github.com"]}}"#;
+        let r: RuleSpec = serde_json::from_str(json).unwrap();
+        assert_eq!(
+            r.matcher,
+            MatchSpec::HostNotIn {
+                hosts: vec!["api.stripe.com".into(), "*.github.com".into()]
+            }
+        );
+        let back: RuleSpec = serde_json::from_str(&serde_json::to_string(&r).unwrap()).unwrap();
+        assert_eq!(back, r);
+        let deny: RuleSpec = serde_json::from_str(
+            r#"{"id":"t.deny","effect":"alert","match":{"type":"host","hosts":["<public-ip>"]}}"#,
+        )
+        .unwrap();
+        assert!(matches!(deny.matcher, MatchSpec::Host { .. }));
     }
 
     #[test]

@@ -314,3 +314,225 @@ fn parallel_hooks_build_one_chain_and_verify_ledger_checks_it() {
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+// --- cygularity http ---------------------------------------------------------
+// These drive real `curl` through the wrapper against a local origin server.
+// `--noproxy ""` makes curl use the proxy even though the wrapper exempts
+// loopback destinations (which is what real users want for local services).
+
+fn have_curl() -> bool {
+    Command::new("curl")
+        .arg("--version")
+        .output()
+        .is_ok_and(|o| o.status.success())
+}
+
+/// Origin on 127.0.0.1 that answers "hello" and reports each request head.
+fn origin() -> (u16, std::sync::mpsc::Receiver<String>) {
+    use std::io::Read;
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = l.local_addr().unwrap().port();
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        for s in l.incoming() {
+            let Ok(mut s) = s else { continue };
+            let _ = s.set_read_timeout(Some(std::time::Duration::from_secs(5)));
+            let mut buf = [0u8; 4096];
+            let n = s.read(&mut buf).unwrap_or(0);
+            let _ = tx.send(String::from_utf8_lossy(&buf[..n]).into_owned());
+            let _ = s.write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello",
+            );
+        }
+    });
+    (port, rx)
+}
+
+fn http_curl(mode: &str, audit: &std::path::Path, curl_args: &[&str]) -> Output {
+    Command::new(BIN)
+        .arg("--audit-log")
+        .arg(audit)
+        .args([
+            "http",
+            "--",
+            "curl",
+            "-s",
+            "--noproxy",
+            "",
+            "--max-time",
+            "10",
+            "-w",
+            "\n%{http_code}",
+        ])
+        .args(curl_args)
+        .env("CYGULARITY_MODE", mode)
+        .env_remove("CYGULARITY_API_KEY")
+        .output()
+        .unwrap()
+}
+
+fn audit_events(path: &std::path::Path) -> Vec<serde_json::Value> {
+    std::fs::read_to_string(path)
+        .unwrap_or_default()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect()
+}
+
+fn http_dir(name: &str) -> std::path::PathBuf {
+    let dir = std::env::temp_dir().join(format!("cyg-http-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+#[test]
+fn http_forwards_allowed_requests_and_records_only_structure() {
+    if !have_curl() {
+        eprintln!("skipping: curl not installed");
+        return;
+    }
+    let (port, seen) = origin();
+    let dir = http_dir("allow");
+    let audit = dir.join("audit.jsonl");
+    let url = format!("http://127.0.0.1:{port}/v1/items/424242?q=topsecret");
+    let o = http_curl("enforce", &audit, &[&url]);
+    assert!(o.status.success(), "{o:?}");
+    assert_eq!(String::from_utf8_lossy(&o.stdout), "hello\n200");
+    let head = seen
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .unwrap();
+    assert!(
+        head.starts_with("GET /v1/items/424242?q=topsecret HTTP/1.1"),
+        "origin-form: {head}"
+    );
+
+    let events = audit_events(&audit);
+    assert_eq!(events.len(), 1, "{events:?}");
+    assert_eq!(events[0]["protocol"], "http");
+    assert_eq!(events[0]["action"], "GET");
+    assert_eq!(
+        events[0]["summary"],
+        format!("GET 127.0.0.1:{port}/v1/items/{{id}}")
+    );
+    assert_eq!(events[0]["verdict"], "allow");
+    let raw = std::fs::read_to_string(&audit).unwrap();
+    assert!(
+        !raw.contains("topsecret") && !raw.contains("424242"),
+        "{raw}"
+    );
+    let v = verify_ledger(&[audit.to_str().unwrap()]);
+    assert_eq!(v.status.code(), Some(0), "{v:?}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn http_enforce_blocks_a_plaintext_token_and_monitor_only_flags_it() {
+    if !have_curl() {
+        eprintln!("skipping: curl not installed");
+        return;
+    }
+    let token = format!("Authorization: token ghp_{}", "a".repeat(36));
+    let dir = http_dir("token");
+
+    let (port, seen) = origin();
+    let audit = dir.join("enforce.jsonl");
+    let url = format!("http://127.0.0.1:{port}/repos");
+    let o = http_curl("enforce", &audit, &["-H", &token, &url]);
+    let out = String::from_utf8_lossy(&o.stdout);
+    assert!(out.ends_with("\n403"), "{out}");
+    assert!(out.contains("secret.github_token"), "{out}");
+    assert!(
+        seen.recv_timeout(std::time::Duration::from_millis(500))
+            .is_err(),
+        "a blocked request must never reach the origin"
+    );
+    let events = audit_events(&audit);
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0]["verdict"], "block");
+    assert_eq!(events[0]["matched_rule"], "secret.github_token");
+    assert!(!std::fs::read_to_string(&audit).unwrap().contains("ghp_"));
+
+    let (port, seen) = origin();
+    let audit = dir.join("monitor.jsonl");
+    let url = format!("http://127.0.0.1:{port}/repos");
+    let o = http_curl("monitor", &audit, &["-H", &token, &url]);
+    assert_eq!(String::from_utf8_lossy(&o.stdout), "hello\n200");
+    assert!(seen.recv_timeout(std::time::Duration::from_secs(5)).is_ok());
+    assert_eq!(audit_events(&audit)[0]["verdict"], "flag");
+    assert!(String::from_utf8_lossy(&o.stderr).contains("FLAG rule=secret.github_token"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn http_connect_tunnels_without_seeing_contents() {
+    if !have_curl() {
+        eprintln!("skipping: curl not installed");
+        return;
+    }
+    let (port, seen) = origin();
+    let dir = http_dir("connect");
+    let audit = dir.join("audit.jsonl");
+    // --proxytunnel makes curl use CONNECT, as it does for every https:// URL.
+    let url = format!("http://127.0.0.1:{port}/private/path?k=v");
+    let o = http_curl("enforce", &audit, &["--proxytunnel", &url]);
+    assert_eq!(String::from_utf8_lossy(&o.stdout), "hello\n200", "{o:?}");
+    assert!(
+        seen.recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap()
+            .starts_with("GET /private/path?k=v")
+    );
+    let events = audit_events(&audit);
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0]["action"], "CONNECT");
+    assert_eq!(events[0]["summary"], format!("CONNECT 127.0.0.1:{port}"));
+    assert!(!std::fs::read_to_string(&audit).unwrap().contains("private"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn http_propagates_exit_code_and_fails_cleanly_without_a_command() {
+    if have_curl() {
+        let o = run(
+            &["http", "--", "curl", "--definitely-not-an-option"],
+            "monitor",
+            b"",
+        );
+        assert_eq!(o.status.code(), Some(2), "{o:?}");
+    }
+    let o = run(
+        &["http", "--", "definitely-not-a-real-binary-xyz"],
+        "monitor",
+        b"",
+    );
+    assert_eq!(o.status.code(), Some(1), "{o:?}");
+    assert!(String::from_utf8_lossy(&o.stderr).contains("failed to start"));
+}
+
+#[cfg(unix)]
+#[test]
+fn http_sets_proxy_env_for_the_child_only_and_stops_with_it() {
+    let o = Command::new(BIN)
+        .args([
+            "http",
+            "--",
+            "sh",
+            "-c",
+            r#"printf '%s|%s|%s' "$http_proxy" "$HTTPS_PROXY" "$NO_PROXY""#,
+        ])
+        .env("NO_PROXY", "corp.internal")
+        .env_remove("CYGULARITY_API_KEY")
+        .output()
+        .unwrap();
+    assert!(o.status.success(), "{o:?}");
+    let out = String::from_utf8_lossy(&o.stdout).into_owned();
+    let parts: Vec<&str> = out.split('|').collect();
+    assert!(parts[0].starts_with("http://127.0.0.1:"), "{out}");
+    assert_eq!(parts[0], parts[1]);
+    assert_eq!(parts[2], "corp.internal,localhost,127.0.0.1,::1");
+    let addr = parts[0].trim_start_matches("http://");
+    assert!(
+        std::net::TcpStream::connect(addr).is_err(),
+        "the proxy must not outlive the command"
+    );
+}

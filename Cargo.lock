@@ -274,9 +274,13 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
+ "bytes",
  "clap",
  "ed25519-dalek",
  "hex",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
  "regex",
  "reqwest",
  "serde",

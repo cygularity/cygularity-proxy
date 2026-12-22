@@ -9,7 +9,7 @@ use std::time::Duration;
 use tokio::sync::{mpsc, oneshot};
 
 use crate::cache::Cache;
-use crate::cloud::CloudClient;
+use crate::cloud::{CloudClient, UploadError};
 use crate::event::SanitizedEvent;
 use crate::sink::{EventSink, JsonlFileSink};
 
@@ -95,23 +95,86 @@ pub async fn run_batcher(
     let mut rest: &[SanitizedEvent] = &buf;
     while !rest.is_empty() {
         let n = rest.len().min(BATCH_SIZE);
-        match tokio::time::timeout_at(deadline, client.post_events(&rest[..n])).await {
-            Ok(Ok(())) => rest = &rest[n..],
-            _ => break,
+        match tokio::time::timeout_at(deadline, upload(&client, &rest[..n])).await {
+            Ok(Upload {
+                failed_at: None, ..
+            }) => rest = &rest[n..],
+            Ok(Upload {
+                failed_at: Some(i), ..
+            }) => {
+                rest = &rest[i..];
+                break;
+            }
+            Err(_) => break,
         }
     }
     spool_events(cache.as_ref(), rest);
 }
 
 async fn flush(client: &CloudClient, cache: Option<&Cache>, buf: &mut Vec<SanitizedEvent>) {
-    if client.post_events(buf).await.is_err() {
-        spool_events(cache, buf);
+    if let Some(i) = upload(client, buf).await.failed_at {
+        spool_events(cache, &buf[i..]);
     }
     buf.clear();
 }
 
-/// Upload spooled events in batches. Stops at the first failure and puts the
-/// unsent remainder back in the spool. Returns the number uploaded.
+/// Result of [`upload`]: how many events were accepted or dropped, and where
+/// a transient failure stopped it (events from that index were not sent).
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Upload {
+    pub sent: usize,
+    pub dropped: usize,
+    pub failed_at: Option<usize>,
+}
+
+/// Upload one batch. If the control plane refuses the batch itself (e.g. an
+/// older backend that does not know a new `protocol`), retry event by event
+/// and drop only the events refused on their own, so one bad event can never
+/// block the spool behind it.
+pub async fn upload(client: &CloudClient, events: &[SanitizedEvent]) -> Upload {
+    let status = match client.post_events(events).await {
+        Ok(()) => {
+            return Upload {
+                sent: events.len(),
+                ..Upload::default()
+            };
+        }
+        Err(UploadError::Transient(_)) => {
+            return Upload {
+                failed_at: Some(0),
+                ..Upload::default()
+            };
+        }
+        Err(UploadError::Rejected(status)) => status,
+    };
+    let mut out = Upload::default();
+    if events.len() == 1 {
+        out.dropped = 1;
+    } else {
+        for (i, ev) in events.iter().enumerate() {
+            match client.post_events(std::slice::from_ref(ev)).await {
+                Ok(()) => out.sent += 1,
+                Err(UploadError::Rejected(_)) => out.dropped += 1,
+                Err(UploadError::Transient(_)) => {
+                    out.failed_at = Some(i);
+                    break;
+                }
+            }
+        }
+    }
+    if out.dropped > 0 {
+        eprintln!(
+            "[cygularity] warning: the control plane refused {} event(s) (HTTP {status}); dropped them. \
+             If this persists, the dashboard may be older than this proxy.",
+            out.dropped
+        );
+    }
+    out
+}
+
+/// Upload spooled events in batches. Stops at the first transient failure
+/// and puts the unsent remainder back in the spool. Events the control plane
+/// refuses outright are dropped (see [`upload`]). Returns the number accepted.
 pub async fn flush_spool(client: &CloudClient, cache: &Cache) -> usize {
     let mut sent = 0;
     let claimed = cache.claim_spool();
@@ -128,11 +191,14 @@ pub async fn flush_spool(client: &CloudClient, cache: &Cache) -> usize {
         let mut rest: &[SanitizedEvent] = &events;
         while !failed && !rest.is_empty() {
             let n = rest.len().min(BATCH_SIZE);
-            if client.post_events(&rest[..n]).await.is_ok() {
-                sent += n;
-                rest = &rest[n..];
-            } else {
-                failed = true;
+            let u = upload(client, &rest[..n]).await;
+            sent += u.sent;
+            match u.failed_at {
+                None => rest = &rest[n..],
+                Some(i) => {
+                    rest = &rest[i..];
+                    failed = true;
+                }
             }
         }
         if !rest.is_empty() {

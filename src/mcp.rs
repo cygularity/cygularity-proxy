@@ -229,13 +229,13 @@ pub async fn run(fw: Arc<Firewall>, command: &[String]) -> Result<i32> {
 
 /// SIGINT/SIGTERM/SIGHUP (Ctrl-C on Windows) handlers, installed eagerly so a
 /// signal arriving right after the server starts is never missed.
-struct TerminationSignals {
+pub(crate) struct TerminationSignals {
     #[cfg(unix)]
     streams: Option<[tokio::signal::unix::Signal; 3]>,
 }
 
 impl TerminationSignals {
-    fn install() -> Self {
+    pub(crate) fn install() -> Self {
         #[cfg(unix)]
         {
             use tokio::signal::unix::{SignalKind, signal};
@@ -257,7 +257,7 @@ impl TerminationSignals {
 
     /// Signal number of the first termination signal; pending forever if
     /// handlers could not be installed.
-    async fn recv(&mut self) -> i32 {
+    pub(crate) async fn recv(&mut self) -> i32 {
         #[cfg(unix)]
         {
             let Some([int, term, hup]) = self.streams.as_mut() else {
