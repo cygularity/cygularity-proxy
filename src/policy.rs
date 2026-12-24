@@ -11,7 +11,7 @@ use regex::{Regex, RegexBuilder};
 use serde::{Deserialize, Serialize};
 
 use crate::event::{ActionEvent, Decision, Verdict};
-use crate::rules::{self, MatchSpec, RuleSpec};
+use crate::rules::{self, MatchSpec, RuleSource, RuleSpec};
 
 /// Upper bound on compiled size of any (possibly remote) rule regex.
 const REGEX_SIZE_LIMIT: usize = 1 << 20;
@@ -159,6 +159,9 @@ pub struct Rule {
     pub id: String,
     pub description: String,
     pub effect: Effect,
+    pub source: RuleSource,
+    /// The rule as written, for listing (`cygularity rules --json`).
+    pub match_spec: MatchSpec,
     matcher: Matcher,
 }
 
@@ -171,6 +174,10 @@ fn compile_regex(p: &str) -> Result<Regex, regex::Error> {
 
 impl Rule {
     pub fn compile(spec: &RuleSpec) -> Result<Self, String> {
+        Self::compile_as(spec, RuleSource::Builtin)
+    }
+
+    pub fn compile_as(spec: &RuleSpec, source: RuleSource) -> Result<Self, String> {
         let re = |p: &str| compile_regex(p).map_err(|e| e.to_string());
         let matcher = match &spec.matcher {
             MatchSpec::Regex { pattern } => Matcher::Regex(re(pattern)?),
@@ -185,6 +192,8 @@ impl Rule {
             id: spec.id.clone(),
             description: spec.description.clone(),
             effect: spec.effect,
+            source,
+            match_spec: spec.matcher.clone(),
             matcher,
         })
     }
@@ -216,15 +225,32 @@ pub struct PolicyEngine {
 /// Compile specs, skipping disabled ones. Invalid rules are skipped and
 /// reported, never fatal (fail-safe).
 pub fn compile_specs(specs: &[RuleSpec]) -> (Vec<Rule>, Vec<String>) {
+    compile_sourced(specs, |_| RuleSource::Builtin)
+}
+
+fn compile_sourced(
+    specs: &[RuleSpec],
+    source: impl Fn(&RuleSpec) -> RuleSource,
+) -> (Vec<Rule>, Vec<String>) {
     let mut rules = Vec::with_capacity(specs.len());
     let mut errors = Vec::new();
     for spec in specs.iter().filter(|s| s.enabled) {
-        match Rule::compile(spec) {
+        match Rule::compile_as(spec, source(spec)) {
             Ok(r) => rules.push(r),
             Err(e) => errors.push(format!("rule {}: {e}", spec.id)),
         }
     }
     (rules, errors)
+}
+
+/// An engine plus the problems found while building it.
+#[derive(Debug)]
+pub struct Built {
+    pub engine: PolicyEngine,
+    /// Workspace (synced) rules that did not compile.
+    pub workspace_errors: Vec<String>,
+    /// Local rules that were skipped: they did not compile, or reused an id.
+    pub local_errors: Vec<String>,
 }
 
 static BASELINE_SPECS: LazyLock<Vec<RuleSpec>> = LazyLock::new(rules::baseline);
@@ -242,9 +268,49 @@ impl PolicyEngine {
 
     /// Baseline overlaid with synced rules. Returns compile errors alongside.
     pub fn with_overrides(mode: Mode, overrides: &[RuleSpec]) -> (Self, Vec<String>) {
-        let specs = rules::merge(BASELINE_SPECS.clone(), overrides);
-        let (rules, errors) = compile_specs(&specs);
-        (Self { mode, rules }, errors)
+        let b = Self::build(mode, overrides, &[]);
+        (b.engine, b.workspace_errors)
+    }
+
+    /// Baseline overlaid with workspace rules, then local rules appended.
+    ///
+    /// Local rules can only add: one whose id is already used by a built-in
+    /// or workspace rule (even a disabled one) is skipped, so a local file can
+    /// never replace or switch off what the workspace policy enforces.
+    pub fn build(mode: Mode, workspace: &[RuleSpec], local: &[RuleSpec]) -> Built {
+        let specs = rules::merge(BASELINE_SPECS.clone(), workspace);
+        let (mut rules, workspace_errors) = compile_sourced(&specs, |s| {
+            if workspace.iter().any(|w| w.id == s.id) {
+                RuleSource::Workspace
+            } else {
+                RuleSource::Builtin
+            }
+        });
+        let mut taken: std::collections::HashSet<&str> =
+            specs.iter().map(|s| s.id.as_str()).collect();
+        let mut local_errors = Vec::new();
+        for spec in local {
+            if !taken.insert(spec.id.as_str()) {
+                local_errors.push(format!(
+                    "rule {}: id already used by a built-in, workspace or earlier local rule \
+                     (local rules can only add rules; pick a new id)",
+                    spec.id
+                ));
+                continue;
+            }
+            if !spec.enabled {
+                continue;
+            }
+            match Rule::compile_as(spec, RuleSource::Local) {
+                Ok(r) => rules.push(r),
+                Err(e) => local_errors.push(format!("rule {}: {e}", spec.id)),
+            }
+        }
+        Built {
+            engine: Self { mode, rules },
+            workspace_errors,
+            local_errors,
+        }
     }
 
     pub fn mode(&self) -> Mode {
@@ -715,6 +781,96 @@ mod tests {
         assert_eq!(
             e.evaluate(&ev("psql prod_db")).matched_rule.as_deref(),
             Some("team.no_prod")
+        );
+    }
+
+    fn spec(json: &str) -> RuleSpec {
+        serde_json::from_str(json).unwrap()
+    }
+
+    #[test]
+    fn local_rules_only_add_and_never_replace_or_disable() {
+        // A workspace policy that disables sql.drop and adds its own rule.
+        let mut off = rules::baseline()
+            .into_iter()
+            .find(|r| r.id == "sql.drop")
+            .unwrap();
+        off.enabled = false;
+        let ws = spec(
+            r#"{"id":"ws.prod","effect":"alert","match":{"type":"regex","pattern":"prod_db"}}"#,
+        );
+        let local = [
+            spec(
+                r#"{"id":"local.payments","description":"Touches payments","effect":"block","match":{"type":"regex","pattern":"(?i)\\bpayments\\b"}}"#,
+            ),
+            // Tries to weaken a built-in rule: skipped.
+            spec(
+                r#"{"id":"shell.rm_rf_root","effect":"alert","match":{"type":"regex","pattern":"never"}}"#,
+            ),
+            // Tries to re-enable / replace what the workspace switched off: skipped.
+            spec(
+                r#"{"id":"sql.drop","effect":"block","match":{"type":"regex","pattern":"(?i)drop"}}"#,
+            ),
+            // Tries to replace a workspace rule: skipped.
+            spec(r#"{"id":"ws.prod","effect":"block","match":{"type":"regex","pattern":"x"}}"#),
+            // Duplicate of an earlier local rule: skipped.
+            spec(
+                r#"{"id":"local.payments","effect":"alert","match":{"type":"regex","pattern":"y"}}"#,
+            ),
+            // Does not compile: skipped.
+            spec(r#"{"id":"local.bad","effect":"block","match":{"type":"regex","pattern":"("}}"#),
+            // Switched off by its author: silently skipped.
+            spec(
+                r#"{"id":"local.off","enabled":false,"effect":"block","match":{"type":"regex","pattern":"z"}}"#,
+            ),
+        ];
+        let b = PolicyEngine::build(Mode::Enforce, &[off, ws], &local);
+        assert!(b.workspace_errors.is_empty());
+        assert_eq!(b.local_errors.len(), 5, "{:?}", b.local_errors);
+        for id in [
+            "shell.rm_rf_root",
+            "sql.drop",
+            "ws.prod",
+            "local.payments",
+            "local.bad",
+        ] {
+            assert!(
+                b.local_errors.iter().any(|e| e.contains(id)),
+                "{id}: {:?}",
+                b.local_errors
+            );
+        }
+        let e = &b.engine;
+        let rule = |t: &str| e.evaluate(&ev(t)).matched_rule;
+        assert_eq!(
+            e.evaluate(&ev("delete from payments where id=1")).verdict,
+            Verdict::Block
+        );
+        assert_eq!(
+            rule("delete from payments where id=1").as_deref(),
+            Some("local.payments")
+        );
+        assert_eq!(rule("rm -rf /").as_deref(), Some("shell.rm_rf_root"));
+        assert_eq!(e.evaluate(&ev("rm -rf /")).verdict, Verdict::Block);
+        assert_eq!(
+            rule("DROP TABLE users"),
+            None,
+            "workspace switch-off stands"
+        );
+        assert_eq!(e.evaluate(&ev("psql prod_db")).verdict, Verdict::Flag);
+        assert_eq!(rule("z"), None);
+
+        let source = |id: &str| e.rules().iter().find(|r| r.id == id).map(|r| r.source);
+        assert_eq!(source("local.payments"), Some(RuleSource::Local));
+        assert_eq!(source("ws.prod"), Some(RuleSource::Workspace));
+        assert_eq!(source("shell.rm_rf_root"), Some(RuleSource::Builtin));
+        assert_eq!(source("sql.drop"), None);
+        assert_eq!(
+            e.rules()
+                .iter()
+                .filter(|r| r.source == RuleSource::Local)
+                .count(),
+            1
         );
     }
 

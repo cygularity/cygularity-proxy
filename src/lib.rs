@@ -28,6 +28,7 @@ use std::sync::{Arc, RwLock};
 use bundle::PolicyBundle;
 use event::{ActionEvent, Decision, SanitizedEvent};
 use policy::{Detector, Mode, PolicyEngine};
+use rules::RuleSpec;
 use sink::EventSink;
 
 /// Policy engine + sinks + identity, shared by all front-ends. The engine and
@@ -40,6 +41,10 @@ pub struct Firewall {
     local_mode: Option<Mode>,
     /// Salt set explicitly via flag/env; overrides the bundle's.
     local_salt: Option<String>,
+    /// Rules from a local `--rules` file, appended after the workspace policy.
+    local_rules: Vec<RuleSpec>,
+    /// Local rules skipped by the last engine build.
+    local_errors: RwLock<Vec<String>>,
     detectors: Vec<Arc<dyn Detector>>,
     sinks: Vec<Box<dyn EventSink>>,
     pub actor: String,
@@ -56,6 +61,8 @@ impl Firewall {
             applied: RwLock::new(None),
             local_mode,
             local_salt: None,
+            local_rules: Vec::new(),
+            local_errors: RwLock::new(Vec::new()),
             detectors: Vec::new(),
             sinks: Vec::new(),
             actor: actor.into(),
@@ -70,6 +77,43 @@ impl Firewall {
         }
         self.local_salt = salt;
         self
+    }
+
+    /// Add rules from a local file. They can only add checks: a rule reusing
+    /// a built-in or workspace id is skipped (see [`local_rule_errors`]).
+    ///
+    /// [`local_rule_errors`]: Self::local_rule_errors
+    pub fn with_local_rules(mut self, specs: Vec<RuleSpec>) -> Self {
+        self.local_rules = specs;
+        let bundle = self.applied_bundle();
+        let mode = match &bundle {
+            Some(b) => b.effective_mode(self.local_mode),
+            None => self.local_mode.unwrap_or_default(),
+        };
+        let workspace = bundle.map(|b| b.rules).unwrap_or_default();
+        self.install(mode, &workspace);
+        self
+    }
+
+    /// Local rules skipped by the current engine: they did not compile or
+    /// reused an id.
+    pub fn local_rule_errors(&self) -> Vec<String> {
+        match self.local_errors.read() {
+            Ok(g) => g.clone(),
+            Err(p) => p.into_inner().clone(),
+        }
+    }
+
+    /// Build and swap in an engine; returns workspace rule errors.
+    fn install(&self, mode: Mode, workspace: &[RuleSpec]) -> Vec<String> {
+        let built = PolicyEngine::build(mode, workspace, &self.local_rules);
+        if let Ok(mut g) = self.engine.write() {
+            *g = Arc::new(built.engine);
+        }
+        if let Ok(mut g) = self.local_errors.write() {
+            *g = built.local_errors;
+        }
+        built.workspace_errors
     }
 
     pub fn with_sink(mut self, sink: Box<dyn EventSink>) -> Self {
@@ -112,10 +156,7 @@ impl Firewall {
     /// skipped; the rest still apply).
     pub fn apply_bundle(&self, b: PolicyBundle) -> Vec<String> {
         let mode = b.effective_mode(self.local_mode);
-        let (engine, errors) = PolicyEngine::with_overrides(mode, &b.rules);
-        if let Ok(mut g) = self.engine.write() {
-            *g = Arc::new(engine);
-        }
+        let errors = self.install(mode, &b.rules);
         if self.local_salt.is_none()
             && let Ok(mut g) = self.salt.write()
         {
@@ -148,5 +189,78 @@ impl Firewall {
             }
         }
         d
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::bundle::{Entitlements, PolicyBundle};
+    use crate::event::{Protocol, Verdict};
+
+    fn ev(target: &str) -> ActionEvent {
+        ActionEvent {
+            actor: "t".into(),
+            protocol: Protocol::Exec,
+            action: "exec".into(),
+            target: target.into(),
+            summary: String::new(),
+            host: None,
+            context: String::new(),
+        }
+    }
+
+    fn bundle(version: u64, rules: Vec<RuleSpec>) -> PolicyBundle {
+        PolicyBundle {
+            version,
+            workspace_id: "ws".into(),
+            plan: "team".into(),
+            mode: Mode::Enforce,
+            workspace_salt: "salt".into(),
+            entitlements: Entitlements {
+                blocking: true,
+                ..Default::default()
+            },
+            rules,
+            issued_at: 0,
+        }
+    }
+
+    fn spec(json: &str) -> RuleSpec {
+        serde_json::from_str(json).unwrap()
+    }
+
+    /// Every policy sync rebuilds the engine; local rules must come back each time,
+    /// and a workspace rule that later claims a local rule's id takes precedence.
+    #[test]
+    fn local_rules_survive_policy_updates_and_yield_to_workspace_ids() {
+        let local = spec(
+            r#"{"id":"local.payments","effect":"block","match":{"type":"regex","pattern":"payments"}}"#,
+        );
+        let fw = Firewall::new(None, "dev").with_local_rules(vec![local]);
+        assert_eq!(
+            fw.check(&ev("rm payments")).verdict,
+            Verdict::Flag,
+            "monitor by default"
+        );
+
+        assert!(fw.apply_bundle(bundle(1, vec![])).is_empty());
+        let d = fw.check(&ev("rm payments"));
+        assert_eq!(d.verdict, Verdict::Block, "dashboard enforce + local rule");
+        assert_eq!(d.matched_rule.as_deref(), Some("local.payments"));
+        assert!(fw.local_rule_errors().is_empty());
+
+        // The workspace now defines the same id: its version wins, the local one is reported.
+        let ws = spec(
+            r#"{"id":"local.payments","effect":"alert","match":{"type":"regex","pattern":"payments"}}"#,
+        );
+        assert!(fw.apply_bundle(bundle(2, vec![ws])).is_empty());
+        assert_eq!(fw.check(&ev("rm payments")).verdict, Verdict::Flag);
+        assert_eq!(fw.local_rule_errors().len(), 1);
+
+        // And when it goes away again, the local rule is back.
+        assert!(fw.apply_bundle(bundle(3, vec![])).is_empty());
+        assert_eq!(fw.check(&ev("rm payments")).verdict, Verdict::Block);
+        assert!(fw.local_rule_errors().is_empty());
     }
 }

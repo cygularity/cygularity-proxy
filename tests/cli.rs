@@ -12,6 +12,7 @@ fn run(args: &[&str], mode: &str, stdin: &[u8]) -> Output {
         .env("CYGULARITY_MODE", mode)
         .env_remove("CYGULARITY_API_KEY")
         .env_remove("CYGULARITY_AUDIT_LOG")
+        .env_remove("CYGULARITY_RULES")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -556,4 +557,149 @@ fn http_refuses_to_bypass_an_unsupported_upstream_proxy() {
         "{err}"
     );
     assert!(!err.contains("hunter2") && !err.contains("bob"), "{err}");
+}
+
+/// A unique scratch file under the OS temp dir.
+fn scratch_file(name: &str, contents: &str) -> std::path::PathBuf {
+    let dir = std::env::temp_dir().join(format!(
+        "cygularity-cli-{}-{}",
+        std::process::id(),
+        name.replace('.', "-")
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let p = dir.join(name);
+    std::fs::write(&p, contents).unwrap();
+    p
+}
+
+const LOCAL_RULES: &str = r#"{"rules": [
+  {"id": "acme.no_payments_delete", "description": "Deletes from the payments table",
+   "effect": "block", "match": {"type": "regex", "pattern": "(?i)\\bdelete\\s+from\\s+payments\\b"}}
+]}"#;
+
+/// Users can see every active rule without reading code, and local rules show up as such.
+#[test]
+fn rules_lists_builtin_and_local_rules() {
+    let o = run(&["rules"], "monitor", b"");
+    assert!(o.status.success(), "{o:?}");
+    let out = String::from_utf8_lossy(&o.stdout);
+    for id in [
+        "sql.drop",
+        "shell.rm_rf_root",
+        "secret.env_file",
+        "http.paste_or_tunnel",
+    ] {
+        assert!(out.contains(id), "{id} listed: {out}");
+    }
+    assert!(
+        out.contains("18 active: 18 built-in, 0 workspace, 0 local"),
+        "{out}"
+    );
+    assert!(out.contains("mode: monitor"), "{out}");
+
+    let file = scratch_file("rules.json", LOCAL_RULES);
+    let f = file.to_str().unwrap();
+    let o = run(
+        &["--rules", f, "--mode", "enforce", "rules"],
+        "monitor",
+        b"",
+    );
+    assert!(o.status.success(), "{o:?}");
+    let out = String::from_utf8_lossy(&o.stdout);
+    assert!(out.contains("acme.no_payments_delete"), "{out}");
+    assert!(
+        out.contains("19 active: 18 built-in, 0 workspace, 1 local"),
+        "{out}"
+    );
+    assert!(
+        out.contains("mode: enforce") && out.contains("(ok)"),
+        "{out}"
+    );
+
+    let o = run(&["--rules", f, "rules", "--json"], "monitor", b"");
+    assert!(o.status.success(), "{o:?}");
+    let v: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
+    assert_eq!(v["mode"], "monitor");
+    let local = v["rules"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["id"] == "acme.no_payments_delete")
+        .expect("local rule in JSON");
+    assert_eq!(local["source"], "local");
+    assert_eq!(local["effect"], "block");
+    assert_eq!(local["match"]["type"], "regex");
+    assert_eq!(v["local_rule_problems"].as_array().unwrap().len(), 0);
+}
+
+/// Local rules block like any other rule, but can never take over a built-in
+/// one; a broken file is reported and never stops the command (fail-safe).
+#[test]
+fn local_rules_add_checks_and_bad_files_never_stop_the_command() {
+    let file = scratch_file("block.json", LOCAL_RULES);
+    let f = file.to_str().unwrap();
+    let o = run(
+        &[
+            "--rules",
+            f,
+            "exec",
+            "--",
+            "echo",
+            "delete from payments where id=1",
+        ],
+        "enforce",
+        b"",
+    );
+    assert_eq!(o.status.code(), Some(126), "{o:?}");
+    assert!(String::from_utf8_lossy(&o.stderr).contains("BLOCK rule=acme.no_payments_delete"));
+
+    // Trying to weaken a built-in rule: skipped, the built-in still blocks, `rules` exits 1.
+    let weaken = scratch_file(
+        "weaken.json",
+        r#"[{"id": "shell.rm_rf_root", "effect": "alert", "match": {"type": "regex", "pattern": "never"}}]"#,
+    );
+    let w = weaken.to_str().unwrap();
+    let o = run(&["--rules", w, "rules"], "monitor", b"");
+    assert_eq!(o.status.code(), Some(1), "{o:?}");
+    assert!(String::from_utf8_lossy(&o.stdout).contains("local rules can only add rules"));
+    let o = run(
+        &["--rules", w, "exec", "--", "echo", "rm -rf /"],
+        "enforce",
+        b"",
+    );
+    assert_eq!(o.status.code(), Some(126), "{o:?}");
+    assert!(String::from_utf8_lossy(&o.stderr).contains("BLOCK rule=shell.rm_rf_root"));
+
+    // Broken or missing files: warn, keep the other rules, still run the command.
+    let bad = scratch_file("bad.json", r#"{"rules": [{"id": "x", "effect": "maybe"}]}"#);
+    for path in [bad.to_str().unwrap(), "/nonexistent/cygularity-rules.json"] {
+        let o = run(
+            &["--rules", path, "exec", "--", "echo", "still-runs"],
+            "enforce",
+            b"",
+        );
+        assert!(o.status.success(), "{o:?}");
+        assert_eq!(lines(&o), ["still-runs"]);
+        let err = String::from_utf8_lossy(&o.stderr);
+        assert!(err.contains("not loaded"), "{err}");
+        let o = run(&["--rules", path, "rules"], "monitor", b"");
+        assert_eq!(o.status.code(), Some(1), "{o:?}");
+        assert!(String::from_utf8_lossy(&o.stdout).contains("has problems"));
+    }
+}
+
+#[test]
+fn help_points_users_at_rules_and_examples() {
+    let o = run(&["--help"], "monitor", b"");
+    assert!(o.status.success(), "{o:?}");
+    let out = String::from_utf8_lossy(&o.stdout);
+    for s in [
+        "rules ",
+        "--rules <FILE>",
+        "Examples:",
+        "cygularity rules",
+        "Docs: https://",
+    ] {
+        assert!(out.contains(s), "{s:?} in help: {out}");
+    }
 }

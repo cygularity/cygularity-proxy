@@ -47,9 +47,14 @@ cygularity http -- python agent.py
 # Fetch the latest workspace policy and upload spooled telemetry once
 cygularity sync
 
+# List the active rules (built-in, workspace and your own) and the current mode
+cygularity rules
+
 # Show effective mode, policy version, plan and cache state
 cygularity status
 ```
+
+`cygularity --help` lists every command with examples; `cygularity <command> --help` explains one.
 
 Example Claude Code hook config (`.claude/settings.json`):
 
@@ -71,6 +76,7 @@ Example Claude Code hook config (`.claude/settings.json`):
 | `--key` | `CYGULARITY_API_KEY` | Workspace key. Optional; without it the proxy runs fully offline. |
 | `--api-url` | `CYGULARITY_API_URL` | Control-plane URL |
 | `--actor` | `CYGULARITY_ACTOR` | Identity recorded on events (default `$USER`) |
+| `--rules` | `CYGULARITY_RULES` | Add your own rules from a JSON file (see "Your own rules" below) |
 | `--audit-log` | `CYGULARITY_AUDIT_LOG` | Append sanitized events to a hash-chained JSONL audit log (see below) |
 | `--workspace-salt` | `CYGULARITY_WORKSPACE_SALT` | Override the salt for target hashes (normally comes from the workspace policy) |
 | | `CYGULARITY_POLICY_PUBKEY` | Extra trusted policy-signing keys, `key_id:base64[,...]` (dev / self-hosted) |
@@ -158,6 +164,8 @@ With an API key the proxy makes two kinds of outbound HTTPS call. The cloud neve
 
 ## Baseline rules (built in, work offline)
 
+`cygularity rules` prints the rules that are active right now (`--json` includes each rule's match).
+
 | Rule | Effect |
 |---|---|
 | `sql.drop`, `sql.truncate`, `sql.delete_without_where`, `sql.update_without_where` | block |
@@ -166,6 +174,48 @@ With an API key the proxy makes two kinds of outbound HTTPS call. The cloud neve
 | `shell.chmod_world_writable` | alert |
 | `secret.env_file`, `secret.private_key`, `secret.aws_access_key`, `secret.github_token`, `secret.stripe_live_key`, `secret.cygularity_key` | block |
 | `http.public_ip` (a public IP address instead of a hostname), `http.paste_or_tunnel` (paste, file-drop, request-bin and tunnel services) | alert |
+
+## Your own rules
+
+Add checks without an account, in the same format as workspace rules:
+
+```json
+{
+  "rules": [
+    {
+      "id": "acme.no_payments_delete",
+      "description": "Deletes from the payments table",
+      "effect": "block",
+      "match": { "type": "regex", "pattern": "(?i)\\bdelete\\s+from\\s+payments\\b" }
+    },
+    {
+      "id": "acme.only_our_apis",
+      "description": "Connects outside our allowed hosts",
+      "effect": "alert",
+      "match": { "type": "host_not_in", "hosts": ["api.acme.com", "*.github.com"] }
+    }
+  ]
+}
+```
+
+```bash
+cygularity --rules acme-rules.json rules                     # check the file and see the result
+cygularity --rules acme-rules.json --mode enforce exec -- ./deploy.sh
+export CYGULARITY_RULES=$PWD/acme-rules.json                 # or set it once
+```
+
+- **Fields:** `id` (1 to 128 letters, digits, `.`, `_`, `:` or `-`), `description`, `effect` (`block` or `alert`), optional `"enabled": false`, and `match`.
+- **Match types:**
+  - `regex`: `pattern` anywhere in the target (SQL, command line, tool arguments; for plain HTTP also the headers).
+  - `statement_unless`: some `;`-separated statement matches `pattern` but not `unless`.
+  - `host`: HTTP only; the destination is one of `hosts`.
+  - `host_not_in`: HTTP only; the destination is none of `hosts` (an allowlist).
+  - Host patterns: `example.com`, `*.example.com` (subdomains), `*` (any host) or `<public-ip>`. Regexes use Rust [`regex`](https://docs.rs/regex) syntax.
+- **Local rules can only add.** A rule whose `id` is already used by a built-in or workspace rule is skipped, so a local file can never replace or switch off what the built-in rules or the dashboard enforce. Use a prefix of your own, like `acme.`.
+- **`block` blocks only in enforce mode**, like every rule.
+- **A file that cannot be read or parsed is reported on stderr, and the command still runs** on the other rules (fail-safe). `cygularity --rules FILE rules` exits 1 when anything in the file was skipped, so you can check it in CI.
+- **What gets sent to a workspace:** local rule ids appear as `matched_rule` in events sent to it. The patterns themselves never leave the machine.
+- **Limits:** at most 500 rules and 1 MiB per file.
 
 ## Development
 

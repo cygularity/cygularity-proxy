@@ -47,6 +47,97 @@ fn default_true() -> bool {
     true
 }
 
+/// Where an active rule came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RuleSource {
+    /// Compiled into the proxy ([`baseline`]).
+    Builtin,
+    /// From the signed workspace policy (dashboard, rule packs).
+    Workspace,
+    /// From a local `--rules` file.
+    Local,
+}
+
+impl RuleSource {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Builtin => "built-in",
+            Self::Workspace => "workspace",
+            Self::Local => "local",
+        }
+    }
+}
+
+/// Upper bounds for a local `--rules` file.
+pub const MAX_LOCAL_RULES_BYTES: u64 = 1024 * 1024;
+pub const MAX_LOCAL_RULES: usize = 500;
+/// Same limit the cloud applies to `matched_rule`.
+pub const MAX_RULE_ID_LEN: usize = 128;
+
+/// Rule ids end up in telemetry as `matched_rule`, so keep them short and plain.
+pub fn valid_rule_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= MAX_RULE_ID_LEN
+        && id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "._:-".contains(c))
+}
+
+/// Parse a local rules file: `{"rules": [RuleSpec, ...]}` or a bare array.
+/// Fails as a whole on malformed JSON, too many rules or an invalid id;
+/// individual rules that do not compile are reported later by the engine.
+pub fn parse_local(bytes: &[u8]) -> Result<Vec<RuleSpec>, String> {
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Wrapped {
+        rules: Vec<RuleSpec>,
+    }
+    // Pick the shape from the first character so serde's error names the real problem.
+    let bare = bytes
+        .iter()
+        .find(|b| !b.is_ascii_whitespace())
+        .is_some_and(|&b| b == b'[');
+    let parsed = if bare {
+        serde_json::from_slice::<Vec<RuleSpec>>(bytes)
+    } else {
+        serde_json::from_slice::<Wrapped>(bytes).map(|w| w.rules)
+    };
+    let specs = parsed.map_err(|e| format!("not a valid rules file: {e}"))?;
+    if specs.len() > MAX_LOCAL_RULES {
+        return Err(format!(
+            "{} rules; a local file may hold at most {MAX_LOCAL_RULES}",
+            specs.len()
+        ));
+    }
+    for s in &specs {
+        if !valid_rule_id(&s.id) {
+            return Err(format!(
+                "invalid rule id {:?}: use 1 to {MAX_RULE_ID_LEN} letters, digits, '.', '_', ':' or '-'",
+                s.id
+            ));
+        }
+    }
+    Ok(specs)
+}
+
+/// Read and parse a local rules file (size-limited).
+pub fn load_local(path: &std::path::Path) -> Result<Vec<RuleSpec>, String> {
+    use std::io::Read;
+    let file = std::fs::File::open(path).map_err(|e| format!("cannot open: {e}"))?;
+    let mut buf = Vec::new();
+    file.take(MAX_LOCAL_RULES_BYTES + 1)
+        .read_to_end(&mut buf)
+        .map_err(|e| format!("cannot read: {e}"))?;
+    if buf.len() as u64 > MAX_LOCAL_RULES_BYTES {
+        return Err(format!(
+            "file is larger than {} KiB",
+            MAX_LOCAL_RULES_BYTES / 1024
+        ));
+    }
+    parse_local(&buf)
+}
+
 /// Overlay `overrides` onto `base`: same id replaces in place, new ids append.
 pub fn merge(base: Vec<RuleSpec>, overrides: &[RuleSpec]) -> Vec<RuleSpec> {
     let mut out = base;
@@ -187,6 +278,38 @@ mod tests {
         )
         .unwrap();
         assert!(matches!(deny.matcher, MatchSpec::Host { .. }));
+    }
+
+    #[test]
+    fn local_files_parse_wrapped_or_bare_and_reject_bad_input() {
+        let rule = r#"{"id":"team.no_payments","description":"No payments table","effect":"block","match":{"type":"regex","pattern":"(?i)\\bpayments\\b"}}"#;
+        let wrapped = parse_local(format!(r#"{{"rules":[{rule}]}}"#).as_bytes()).unwrap();
+        let bare = parse_local(format!("[{rule}]").as_bytes()).unwrap();
+        assert_eq!(wrapped, bare);
+        assert_eq!(wrapped[0].id, "team.no_payments");
+        assert!(parse_local(b"{\"rules\":[]}").unwrap().is_empty());
+
+        let err = parse_local(
+            br#"{"rules":[{"id":"x","effect":"maybe","match":{"type":"regex","pattern":"a"}}]}"#,
+        )
+        .unwrap_err();
+        assert!(err.starts_with("not a valid rules file"), "{err}");
+        assert!(parse_local(b"not json").is_err());
+        let err = parse_local(
+            br#"[{"id":"has space","effect":"block","match":{"type":"regex","pattern":"a"}}]"#,
+        )
+        .unwrap_err();
+        assert!(err.contains("invalid rule id"), "{err}");
+        let long = "a".repeat(MAX_RULE_ID_LEN + 1);
+        assert!(!valid_rule_id(&long));
+        assert!(valid_rule_id("acme:sql.no-drop_v2"));
+
+        let many = format!("[{}]", vec![rule; MAX_LOCAL_RULES + 1].join(","));
+        assert!(
+            parse_local(many.as_bytes())
+                .unwrap_err()
+                .contains("at most")
+        );
     }
 
     #[test]

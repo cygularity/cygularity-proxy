@@ -10,10 +10,25 @@ use cygularity::bundle::TrustedKeys;
 use cygularity::cache::{self, Cache};
 use cygularity::cloud::CloudClient;
 use cygularity::ledger::{self, ChainedJsonlSink, VerifyOptions};
-use cygularity::policy::Mode;
+use cygularity::policy::{Effect, Mode};
+use cygularity::rules::{self, RuleSource};
 use cygularity::sink::StderrSink;
 use cygularity::sync::{self, Background, SyncOutcome};
 use cygularity::telemetry;
+
+const AFTER_HELP: &str = "\
+Examples:
+  cygularity rules                                  see which rules are active
+  cygularity exec -- npm test                       check a command, then run it
+  cygularity --mode enforce exec -- ./deploy.sh     block, not just warn
+  cygularity --rules my-rules.json rules            add your own rules (and check the file)
+  cygularity mcp -- npx -y @modelcontextprotocol/server-postgres postgres://localhost/db
+  cygularity http -- python agent.py                watch where a script connects
+
+Without an API key everything runs offline on the built-in rules, in monitor
+mode (flags, never blocks). See `cygularity <command> --help` for details.
+
+Docs: https://github.com/cygularity/cygularity-proxy#readme";
 
 /// Max hook payload we read from stdin (fail-open beyond this).
 const MAX_HOOK_INPUT: u64 = 8 * 1024 * 1024;
@@ -22,7 +37,9 @@ const MAX_HOOK_INPUT: u64 = 8 * 1024 * 1024;
 #[command(
     name = "cygularity",
     version,
-    about = "Cygularity AI Action Firewall: local proxy for MCP and CLI agent actions"
+    about = "Cygularity AI Action Firewall: checks what AI agents do (MCP tools, shell commands, \
+             agent hooks, HTTP) against local rules before it happens",
+    after_help = AFTER_HELP
 )]
 struct Cli {
     /// Override the workspace mode. Without it: the dashboard's mode if synced,
@@ -56,6 +73,17 @@ struct Cli {
     /// (check it with `cygularity verify-ledger`).
     #[arg(long, env = "CYGULARITY_AUDIT_LOG", global = true)]
     audit_log: Option<PathBuf>,
+
+    /// Add your own rules from a JSON file (same format as workspace rules).
+    /// Local rules can only add checks: one reusing a built-in or workspace
+    /// rule id is skipped. Check the file with `cygularity --rules FILE rules`.
+    #[arg(
+        long = "rules",
+        env = "CYGULARITY_RULES",
+        global = true,
+        value_name = "FILE"
+    )]
+    rules_file: Option<PathBuf>,
 
     /// Override the workspace salt for target hashes (normally from policy sync).
     #[arg(
@@ -98,6 +126,16 @@ enum Cmd {
     Sync {
         #[arg(long)]
         quiet: bool,
+    },
+    /// List the active rules: built-in, workspace and local.
+    ///
+    /// Shows what is checked right now, including changes from the synced
+    /// workspace policy and rules from --rules. Reads only local state.
+    /// Exit 1 if the --rules file could not be used in full.
+    Rules {
+        /// Print JSON (including each rule's match) instead of a table.
+        #[arg(long)]
+        json: bool,
     },
     /// Show effective mode, policy and cache state.
     Status,
@@ -176,6 +214,30 @@ fn run(cli: Cli) -> Result<i32> {
     };
 
     let mut fw = Firewall::new(cli.mode, actor).with_salt(cli.workspace_salt.clone());
+    let listing = matches!(cli.command, Cmd::Rules { .. });
+    // `rules` reports problems itself; other commands warn and carry on (fail-safe).
+    let mut rules_file_error = None;
+    if let Some(p) = &cli.rules_file {
+        match rules::load_local(p) {
+            Ok(specs) => {
+                fw = fw.with_local_rules(specs);
+                if !listing {
+                    for e in fw.local_rule_errors() {
+                        eprintln!("[cygularity] warning: {}: skipped {e}", p.display());
+                    }
+                }
+            }
+            Err(e) => {
+                if !listing {
+                    eprintln!(
+                        "[cygularity] warning: local rules {} not loaded, using the other rules: {e}",
+                        p.display()
+                    );
+                }
+                rules_file_error = Some(e);
+            }
+        }
+    }
     if let Some(p) = &cli.audit_log {
         match ChainedJsonlSink::open(p) {
             Ok(s) => fw = fw.with_sink(Box::new(s)),
@@ -227,8 +289,15 @@ fn run(cli: Cli) -> Result<i32> {
             let rt = tokio::runtime::Runtime::new().context("starting runtime")?;
             rt.block_on(run_sync(fw, &ctx, quiet))
         }
+        Cmd::Rules { json } => Ok(list_rules(
+            &fw,
+            &ctx,
+            cli.rules_file.as_deref(),
+            rules_file_error,
+            json,
+        )),
         Cmd::Status => {
-            status(&fw, &ctx, cli.mode);
+            status(&fw, &ctx, cli.mode, cli.rules_file.as_deref());
             Ok(0)
         }
         Cmd::VerifyLedger { .. } => Ok(2), // handled above
@@ -350,7 +419,129 @@ fn fmt_version(v: Option<u64>) -> String {
     v.map(|v| v.to_string()).unwrap_or_else(|| "none".into())
 }
 
-fn status(fw: &Firewall, ctx: &Ctx, local_mode: Option<Mode>) {
+fn effect_name(e: Effect) -> &'static str {
+    match e {
+        Effect::Alert => "alert",
+        Effect::Block => "block",
+    }
+}
+
+fn mode_name(m: Mode) -> &'static str {
+    match m {
+        Mode::Monitor => "monitor",
+        Mode::Enforce => "enforce",
+    }
+}
+
+/// `cygularity rules`: what the engine checks right now.
+fn list_rules(
+    fw: &Firewall,
+    ctx: &Ctx,
+    rules_file: Option<&std::path::Path>,
+    file_error: Option<String>,
+    json: bool,
+) -> i32 {
+    if let Some(cache) = &ctx.cache {
+        sync::load_cached(fw, cache, &ctx.keys);
+    }
+    let engine = fw.engine();
+    let mode = engine.mode();
+    let mut problems: Vec<String> = file_error.into_iter().collect();
+    problems.extend(fw.local_rule_errors());
+    let disabled = fw
+        .applied_bundle()
+        .map(|b| {
+            b.rules
+                .iter()
+                .filter(|r| !r.enabled && rules::baseline().iter().any(|base| base.id == r.id))
+                .count()
+        })
+        .unwrap_or(0);
+
+    if json {
+        let rules: Vec<serde_json::Value> = engine
+            .rules()
+            .iter()
+            .map(|r| {
+                serde_json::json!({
+                    "id": r.id,
+                    "effect": effect_name(r.effect),
+                    "source": r.source,
+                    "description": r.description,
+                    "match": r.match_spec,
+                })
+            })
+            .collect();
+        let out = serde_json::json!({
+            "mode": mode_name(mode),
+            "rules": rules,
+            "builtin_disabled_by_workspace": disabled,
+            "local_rules_file": rules_file.map(|p| p.display().to_string()),
+            "local_rule_problems": problems,
+        });
+        println!("{out:#}");
+        return i32::from(!problems.is_empty());
+    }
+
+    let id_w = engine
+        .rules()
+        .iter()
+        .map(|r| r.id.len())
+        .max()
+        .unwrap_or(4)
+        .max(4);
+    println!(
+        "{:<id_w$}  {:<6} {:<10} DESCRIPTION",
+        "RULE", "EFFECT", "SOURCE"
+    );
+    for r in engine.rules() {
+        println!(
+            "{:<id_w$}  {:<6} {:<10} {}",
+            r.id,
+            effect_name(r.effect),
+            r.source.as_str(),
+            r.description
+        );
+    }
+    let count = |s: RuleSource| engine.rules().iter().filter(|r| r.source == s).count();
+    println!();
+    println!(
+        "{} active: {} built-in, {} workspace, {} local",
+        engine.rules().len(),
+        count(RuleSource::Builtin),
+        count(RuleSource::Workspace),
+        count(RuleSource::Local)
+    );
+    if disabled > 0 {
+        println!("{disabled} built-in rule(s) switched off by the workspace policy");
+    }
+    match mode {
+        Mode::Monitor => println!(
+            "mode: monitor (block rules only flag; nothing is blocked. Use --mode enforce to block)"
+        ),
+        Mode::Enforce => println!("mode: enforce (block rules block; alert rules only flag)"),
+    }
+    if let Some(p) = rules_file {
+        if problems.is_empty() {
+            println!("local rules file: {} (ok)", p.display());
+        } else {
+            println!("local rules file: {} has problems:", p.display());
+            for e in &problems {
+                println!("  - {e}");
+            }
+        }
+    } else {
+        println!("add your own: cygularity --rules my-rules.json ... (see --help)");
+    }
+    i32::from(!problems.is_empty())
+}
+
+fn status(
+    fw: &Firewall,
+    ctx: &Ctx,
+    local_mode: Option<Mode>,
+    rules_file: Option<&std::path::Path>,
+) {
     if let Some(cache) = &ctx.cache {
         sync::load_cached(fw, cache, &ctx.keys);
     }
@@ -387,7 +578,27 @@ fn status(fw: &Firewall, ctx: &Ctx, local_mode: Option<Mode>) {
         ),
         None => println!("policy:        baseline only (no verified cached policy)"),
     }
-    println!("active rules:  {}", engine.rules().len());
+    println!(
+        "active rules:  {} (list them with `cygularity rules`)",
+        engine.rules().len()
+    );
+    if let Some(p) = rules_file {
+        let local = engine
+            .rules()
+            .iter()
+            .filter(|r| r.source == RuleSource::Local)
+            .count();
+        let skipped = fw.local_rule_errors().len();
+        println!(
+            "local rules:   {local} from {}{}",
+            p.display(),
+            if skipped > 0 {
+                format!(" ({skipped} skipped, see `cygularity rules`)")
+            } else {
+                String::new()
+            }
+        );
+    }
     println!("signing keys:  {} trusted", ctx.keys.len());
     if let Some(c) = &ctx.cache {
         println!("cache:         {}", c.dir().display());
