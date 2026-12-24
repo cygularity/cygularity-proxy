@@ -14,7 +14,7 @@ git tag -a v0.2.0 -m v0.2.0 && git push origin v0.2.0
 gh run watch "$(gh run list --workflow release.yml --limit 1 --json databaseId -q '.[0].databaseId')"
 ```
 
-Only repository admins can create `v*` tags (a ruleset), and tags cannot be moved or deleted.
+Only repository admins can create `v*` tags, and nobody can move or delete them (rulesets). `main` takes changes only through pull requests with green CI.
 
 **Try a release candidate first** when the workflow or packaging changed: `0.3.0-rc.1` publishes to GitHub
 (as a pre-release), npm under the `next` tag and Docker as `:0.3.0-rc.1` only, and skips Homebrew. Test with
@@ -41,7 +41,7 @@ Nothing is published until all builds pass, so a failed **verify** or **build** 
 | Symptom | Fix |
 |---|---|
 | A build job is cancelled with "The job was not acquired by Runner" | GitHub ran out of runners (usually macOS). **Re-run failed jobs** on the same run. |
-| `verify` says the tag does not match `Cargo.toml` | Delete the tag on GitHub (admin) or pick the next version; tag the commit where `Cargo.toml` has that version. |
+| `verify` says the tag does not match `Cargo.toml` | Tags can't be moved or deleted (ruleset), so use the next version: set it in `Cargo.toml`, merge, and tag that commit. |
 | `npm` fails with 401/403 | `NPM_TOKEN` expired or lacks the `@cygularity` scope: make a new token, update the secret, re-run failed jobs. Already published packages are skipped. |
 | `npm` succeeded but `npx` returns 404 for a few minutes | Normal right after a new package is first published (npm processing and CDN caches). Wait and retry. |
 | `docker` fails at login | `DOCKERHUB_TOKEN` expired or revoked: new Read & Write token, update the secret, re-run failed jobs. |
