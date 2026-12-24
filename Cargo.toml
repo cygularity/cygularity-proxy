@@ -1,6 +1,6 @@
 [package]
 name = "cygularity-proxy"
-version = "0.2.0"
+version = "0.2.1-rc.1"
 edition = "2024"
 rust-version = "1.89"  # std File::lock (audit ledger)
 license = "MIT"
