@@ -109,7 +109,7 @@ accidental damage and naive edits. It does not prove that nobody rewrote the who
 recomputed every hash; that needs external signed checkpoints, which are not built yet. Entries removed
 from the end are only detected with `--expect-head`, using a head obtained independently of the file.
 
-## HTTP traffic
+## HTTP traffic (beta)
 
 `cygularity http -- <command>` covers agents and scripts that call APIs directly (Python `requests`/`urllib`/`httpx`, Node `fetch`, curl, Go) instead of through MCP or a shell hook:
 
@@ -119,6 +119,7 @@ from the end are only detected with `--expect-head`, using a head obtained indep
 - **Blocking:** a blocked request gets `403` with the rule id in the body and in the `X-Cygularity-Rule` header. A blocked tunnel is never opened.
 - **Host rules:** `{"type":"host","hosts":[...]}` (denylist) and `{"type":"host_not_in","hosts":[...]}` (allowlist), with patterns `example.com`, `*.example.com` (subdomains, not the apex), `*` and `<public-ip>`. They apply only to HTTP events. Workspace host rules arrive in the signed bundle like any other rule.
 - **Telemetry volume:** allowed requests with the same summary are recorded at most once a minute; flagged and blocked ones are always recorded.
+- **Corporate proxies:** if `HTTPS_PROXY`, `HTTP_PROXY` or `ALL_PROXY` is already set when you run `cygularity http`, each request is checked first and then forwarded **through that proxy**, honouring your original `NO_PROXY` (hosts, `.domain`, `host:port`, CIDR ranges and `*`). Credentials in the proxy URL (`http://user:password@proxy:8080`) are sent only to that proxy and never recorded. Only `http://` proxy URLs are supported; with an `https://` or SOCKS proxy URL the command is **not started**, so the proxy is never silently bypassed.
 
 Limits (by design, phase 1):
 
@@ -127,6 +128,18 @@ Limits (by design, phase 1):
 - HTTPS contents (path, headers, body) are not visible without TLS interception, which is not implemented.
 - WebSocket upgrades over plain `http://` are not supported; over HTTPS they pass through the tunnel.
 - It records what cooperating programs do. A program can unset the variables and go around it.
+- Upstream proxies are reached over `http://` only (no TLS to the proxy, no SOCKS), with Basic credentials only (no NTLM or Kerberos).
+
+Troubleshooting:
+
+| Symptom | Likely cause and fix |
+|---|---|
+| `502` with `cannot reach host:443 (...)` | The network blocks direct connections. If you normally use a proxy, set `HTTPS_PROXY` and `HTTP_PROXY` to it before running `cygularity http`. |
+| `502` with `requires authentication (HTTP 407)` | Your proxy needs credentials: `HTTPS_PROXY=http://user:password@proxy:8080` (URL-encode special characters, e.g. `@` as `%40`). |
+| `unsupported upstream proxy scheme` and the command did not run | Your proxy URL starts with `https://` or `socks5://`. Most corporate proxies also accept `http://proxy:port` for HTTPS traffic; use that form. |
+| `403` with `X-Cygularity-Rule` | A rule blocked the destination (enforce mode). The rule id is in the response and on the dashboard. |
+| Nothing recorded for a program | It ignores proxy variables (older Node: use Node 24+; some SDKs need a proxy option), or it only talks to `localhost`. |
+| Fewer events than requests | Allowed requests are sampled once a minute per endpoint; flags and blocks are always recorded. |
 
 ## Cloud sync and telemetry
 

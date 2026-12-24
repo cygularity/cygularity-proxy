@@ -19,13 +19,19 @@ pub const MAX_PAYLOAD_BYTES: usize = 4 * 1024 * 1024;
 
 /// Production policy-signing public keys: (key_id, base64 Ed25519 public key).
 /// The matching private keys live only in the control plane. Populate before
-/// the first public release; until then use `CYGULARITY_POLICY_PUBKEY`.
+/// the first public release. `CYGULARITY_POLICY_PUBKEY` adds keys for local
+/// development.
+///
+/// `k1` is the active signer; `k2` is the offline standby.
 ///
 /// Rotation: list the active key *and* a standby key. Bundles name their
 /// signer in `key_id`, so the control plane can switch to the standby key
 /// without breaking proxies already in the field; drop the old key from this
 /// list only once no supported release still depends on it.
-pub const BUILTIN_KEYS: &[(&str, &str)] = &[];
+pub const BUILTIN_KEYS: &[(&str, &str)] = &[
+    ("k1", "URZrBgdk88tDEyPo2Gl4SYhfpgXcjBvmkV0PhydWtmM="),
+    ("k2", "0zV/k5gBgtmjE3Na8Lusu6WxtFbB3LCx/PjbLW4A8EU="),
+];
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SignedBundle {
@@ -157,13 +163,20 @@ impl TrustedKeys {
         self.0.len()
     }
 
+    /// Checks the signature against every trusted key with the bundle's
+    /// `key_id`. Several keys may share an id (a built-in production key and a
+    /// local development key added via `CYGULARITY_POLICY_PUBKEY`); any one of
+    /// them may vouch for the bundle.
     pub fn verify(&self, signed: &SignedBundle) -> Result<PolicyBundle, BundleError> {
-        let key = self
+        let mut candidates = self
             .0
             .iter()
-            .find(|(kid, _)| *kid == signed.key_id)
+            .filter(|(kid, _)| *kid == signed.key_id)
             .map(|(_, k)| k)
-            .ok_or_else(|| BundleError::UnknownKey(signed.key_id.clone()))?;
+            .peekable();
+        if candidates.peek().is_none() {
+            return Err(BundleError::UnknownKey(signed.key_id.clone()));
+        }
         if signed.payload.len() > MAX_PAYLOAD_BYTES * 4 / 3 + 4 {
             return Err(BundleError::TooLarge);
         }
@@ -174,8 +187,9 @@ impl TrustedKeys {
             .decode(&signed.signature)
             .map_err(|_| BundleError::Encoding("signature"))?;
         let sig = Signature::from_slice(&sig_bytes).map_err(|_| BundleError::BadSignature)?;
-        key.verify_strict(&payload, &sig)
-            .map_err(|_| BundleError::BadSignature)?;
+        if !candidates.any(|key| key.verify_strict(&payload, &sig).is_ok()) {
+            return Err(BundleError::BadSignature);
+        }
         serde_json::from_slice(&payload).map_err(|e| BundleError::BadPayload(e.to_string()))
     }
 }
@@ -298,12 +312,39 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn keys_sharing_an_id_each_vouch_for_their_own_bundles() {
+        // A built-in production `k1` plus a developer's local `k1`.
+        let prod = SigningKey::from_bytes(&[11u8; 32]);
+        let dev = signing_key();
+        let other = SigningKey::from_bytes(&[12u8; 32]);
+        let keys = TrustedKeys::from_keys(vec![
+            ("k1".into(), prod.verifying_key()),
+            ("k1".into(), dev.verifying_key()),
+        ]);
+        let sign = |sk: &SigningKey| SignedBundle {
+            key_id: "k1".into(),
+            payload: B64.encode(PAYLOAD),
+            signature: B64.encode(sk.sign(PAYLOAD.as_bytes()).to_bytes()),
+        };
+        assert_eq!(keys.verify(&sign(&prod)).unwrap().version, 3);
+        assert_eq!(keys.verify(&sign(&dev)).unwrap().version, 3);
+        assert!(matches!(
+            keys.verify(&sign(&other)),
+            Err(BundleError::BadSignature)
+        ));
+    }
+
+    #[test]
     fn builtin_keys_parse() {
-        // Every shipped production key must be valid; an empty list is fine pre-release.
+        // Every shipped production key must be valid, there must be at least an
+        // active and a standby key, and key ids must be unique.
         assert_eq!(
             TrustedKeys::from_pairs(BUILTIN_KEYS).len(),
             BUILTIN_KEYS.len()
         );
+        assert!(BUILTIN_KEYS.len() >= 2, "ship an active and a standby key");
+        let ids: std::collections::HashSet<_> = BUILTIN_KEYS.iter().map(|(k, _)| k).collect();
+        assert_eq!(ids.len(), BUILTIN_KEYS.len(), "duplicate key id");
     }
 
     #[test]

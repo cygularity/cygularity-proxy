@@ -536,3 +536,24 @@ fn http_sets_proxy_env_for_the_child_only_and_stops_with_it() {
         "the proxy must not outlive the command"
     );
 }
+
+/// A configured proxy Cygularity cannot chain through must never be bypassed:
+/// the command is not started at all, and the error does not echo credentials.
+#[test]
+fn http_refuses_to_bypass_an_unsupported_upstream_proxy() {
+    let o = Command::new(BIN)
+        .args(["http", "--", "sh", "-c", "echo SHOULD-NOT-RUN"])
+        .env("HTTPS_PROXY", "socks5://bob:hunter2@corp.example:1080")
+        .env_remove("CYGULARITY_API_KEY")
+        .output()
+        .unwrap();
+    assert_eq!(o.status.code(), Some(1), "{o:?}");
+    let out = String::from_utf8_lossy(&o.stdout);
+    let err = String::from_utf8_lossy(&o.stderr);
+    assert!(!out.contains("SHOULD-NOT-RUN"), "{out}");
+    assert!(
+        err.contains("socks5") && err.contains("not bypassed"),
+        "{err}"
+    );
+    assert!(!err.contains("hunter2") && !err.contains("bob"), "{err}");
+}
