@@ -50,49 +50,67 @@ jobs:
     strategy:
       fail-fast: true
       matrix:
+        # Both macOS targets build on one runner: macOS (especially arm64) runners can
+        # queue for a long time, so the release should need only one of them.
         include:
-          - { target: aarch64-apple-darwin, os: macos-latest }
-          - { target: x86_64-apple-darwin, os: macos-latest }
-          - { target: x86_64-unknown-linux-musl, os: ubuntu-latest, zig: true }
-          - { target: aarch64-unknown-linux-musl, os: ubuntu-latest, zig: true }
-          - { target: x86_64-pc-windows-msvc, os: windows-latest }
+          - { name: apple-darwin, os: macos-latest, targets: "aarch64-apple-darwin x86_64-apple-darwin" }
+          - { name: x86_64-unknown-linux-musl, os: ubuntu-latest, targets: x86_64-unknown-linux-musl, zig: true }
+          - { name: aarch64-unknown-linux-musl, os: ubuntu-latest, targets: aarch64-unknown-linux-musl, zig: true }
+          - { name: x86_64-pc-windows-msvc, os: windows-latest, targets: x86_64-pc-windows-msvc }
     runs-on: ${{ matrix.os }}
     env:
       VERSION: ${{ needs.verify.outputs.version }}
+      TARGETS: ${{ matrix.targets }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable branch
         with:
           toolchain: stable  # >= 1.89 (Cargo.toml rust-version)
-          targets: ${{ matrix.target }}
+      - name: Add targets
+        shell: bash
+        run: rustup target add $TARGETS
       - name: Install cargo-zigbuild (static musl cross-compilation)
         if: matrix.zig
         run: pip install ziglang==0.13.0 cargo-zigbuild
       - name: Build
         shell: bash
         run: |
-          if [ "${{ matrix.zig }}" = "true" ]; then
-            cargo zigbuild --release --locked --target ${{ matrix.target }}
-          else
-            cargo build --release --locked --target ${{ matrix.target }}
-          fi
-      - name: Smoke test (native targets)
-        if: matrix.target != 'x86_64-apple-darwin' && matrix.target != 'aarch64-unknown-linux-musl'
+          for t in $TARGETS; do
+            if [ "${{ matrix.zig }}" = "true" ]; then
+              cargo zigbuild --release --locked --target "$t"
+            else
+              cargo build --release --locked --target "$t"
+            fi
+          done
+      - name: Smoke test (targets this runner can execute)
         shell: bash
         run: |
-          exe=target/${{ matrix.target }}/release/cygularity
-          [ -f "$exe.exe" ] && exe="$exe.exe"
-          "$exe" --version | grep -q "$VERSION"
-          echo '{"tool_name":"Bash","tool_input":{"command":"rm -rf /"}}' | "$exe" --mode enforce hook | grep -q deny
+          for t in $TARGETS; do
+            case "$t" in x86_64-apple-darwin|aarch64-unknown-linux-musl) echo "skip $t (cross-compiled)"; continue;; esac
+            exe=target/$t/release/cygularity
+            [ -f "$exe.exe" ] && exe="$exe.exe"
+            "$exe" --version | grep -q "$VERSION"
+            echo '{"tool_name":"Bash","tool_input":{"command":"rm -rf /"}}' | "$exe" --mode enforce hook | grep -q deny
+            "$exe" rules | grep -q "shell.rm_rf_root"
+            echo "ok $t"
+          done
+      - name: Check binary architectures
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          lipo -archs target/aarch64-apple-darwin/release/cygularity | grep -qx arm64
+          lipo -archs target/x86_64-apple-darwin/release/cygularity | grep -qx x86_64
       - name: Package
         shell: bash
         run: |
-          exe=target/${{ matrix.target }}/release/cygularity
-          [ -f "$exe.exe" ] && exe="$exe.exe"
-          scripts/package-archive.sh "$VERSION" ${{ matrix.target }} "$exe" "$PWD/dist"
+          for t in $TARGETS; do
+            exe=target/$t/release/cygularity
+            [ -f "$exe.exe" ] && exe="$exe.exe"
+            scripts/package-archive.sh "$VERSION" "$t" "$exe" "$PWD/dist"
+          done
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: dist-${{ matrix.target }}
+          name: dist-${{ matrix.name }}
           path: dist/
           if-no-files-found: error
 
