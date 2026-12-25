@@ -24,7 +24,7 @@ use std::time::{Duration, SystemTime};
 use sha2::{Digest, Sha256};
 
 use crate::bundle::SignedBundle;
-use crate::sink::open_append_private;
+use crate::sink::open_lock_private;
 
 pub fn base_dir() -> Option<PathBuf> {
     base_dir_from(|name| std::env::var_os(name), cfg!(windows))
@@ -184,7 +184,7 @@ impl Cache {
     /// Run `f` while no other process writes or claims the spool. Without
     /// this, an event could be written to a batch that was already read.
     pub fn with_spool_lock<T>(&self, f: impl FnOnce() -> T) -> T {
-        let lock = open_append_private(&self.dir.join("spool.lock")).ok();
+        let lock = open_lock_private(&self.dir.join("spool.lock")).ok();
         let _held = lock.as_ref().map(|l| l.lock());
         f() // closing the file releases the lock
     }

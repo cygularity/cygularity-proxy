@@ -36,8 +36,10 @@ jobs:
         name: Policy evaluation is under 1ms (release build)
         run: cargo test --release --locked --lib policy::tests::evaluation_is_sub_millisecond
       - if: runner.os == 'Windows'
-        run: |
-          cargo test --locked --lib && cargo test --locked --test home --test setup
+        run: >
+          cargo test --locked --no-fail-fast --lib
+          --test home --test setup --test corpus --test sync
+          -- --skip binary_sync_then_exec_uses_cached_policy
 
   packaging:
     runs-on: ubuntu-latest
