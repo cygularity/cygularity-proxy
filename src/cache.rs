@@ -8,8 +8,11 @@
 //!     last_sync                    marker; mtime throttles background syncs
 //! ```
 //! `<base>` = `$CYGULARITY_CACHE_DIR`, else `$XDG_CACHE_HOME/cygularity`,
-//! else `~/.cache/cygularity`. Directories are 0700 and files 0600.
+//! else `<home>/.cache/cygularity`, where `<home>` is `$HOME`, or on Windows
+//! `%USERPROFILE%` (then `%HOME%`). On Unix directories are 0700 and files 0600;
+//! on Windows they inherit the user profile's permissions.
 
+use std::ffi::OsString;
 use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -20,13 +23,26 @@ use sha2::{Digest, Sha256};
 use crate::bundle::SignedBundle;
 
 pub fn base_dir() -> Option<PathBuf> {
-    if let Some(d) = std::env::var_os("CYGULARITY_CACHE_DIR").filter(|d| !d.is_empty()) {
-        return Some(PathBuf::from(d));
+    base_dir_from(|name| std::env::var_os(name), cfg!(windows))
+}
+
+fn base_dir_from(env: impl Fn(&str) -> Option<OsString>, windows: bool) -> Option<PathBuf> {
+    let var = |name: &str| env(name).filter(|v| !v.is_empty()).map(PathBuf::from);
+    if let Some(d) = var("CYGULARITY_CACHE_DIR") {
+        return Some(d);
     }
-    if let Some(d) = std::env::var_os("XDG_CACHE_HOME").filter(|d| !d.is_empty()) {
-        return Some(PathBuf::from(d).join("cygularity"));
+    if let Some(d) = var("XDG_CACHE_HOME") {
+        return Some(d.join("cygularity"));
     }
-    std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cache").join("cygularity"))
+    // cmd, PowerShell and desktop apps set USERPROFILE but not HOME. Git Bash
+    // sets both, normally to the same folder; preferring USERPROFILE gives one
+    // installation the same state whichever way it is started.
+    let home = if windows {
+        var("USERPROFILE").or_else(|| var("HOME"))
+    } else {
+        var("HOME")
+    };
+    home.map(|h| h.join(".cache").join("cygularity"))
 }
 
 fn create_private_dir(p: &Path) -> io::Result<()> {
@@ -204,6 +220,47 @@ mod tests {
         let d = std::env::temp_dir().join(format!("cyg-cache-{name}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&d);
         d
+    }
+
+    #[test]
+    fn base_dir_per_platform() {
+        let dir = |vars: &[(&str, &str)], windows| {
+            let vars: Vec<(String, OsString)> = vars
+                .iter()
+                .map(|(k, v)| (k.to_string(), OsString::from(v)))
+                .collect();
+            base_dir_from(
+                |n| vars.iter().find(|(k, _)| k == n).map(|(_, v)| v.clone()),
+                windows,
+            )
+        };
+        let under = |h: &str| Some(Path::new(h).join(".cache").join("cygularity"));
+
+        // Windows without HOME (cmd, PowerShell, desktop apps).
+        assert_eq!(dir(&[("USERPROFILE", "up")], true), under("up"));
+        assert_eq!(
+            dir(&[("USERPROFILE", "up"), ("HOME", "h")], true),
+            under("up")
+        );
+        assert_eq!(dir(&[("USERPROFILE", ""), ("HOME", "h")], true), under("h"));
+        // Elsewhere only HOME counts.
+        assert_eq!(
+            dir(&[("USERPROFILE", "up"), ("HOME", "h")], false),
+            under("h")
+        );
+        assert_eq!(dir(&[("USERPROFILE", "up")], false), None);
+        assert_eq!(dir(&[("HOME", "")], false), None);
+        // Explicit locations win on every platform.
+        for windows in [true, false] {
+            let home = [
+                ("USERPROFILE", "up"),
+                ("HOME", "h"),
+                ("XDG_CACHE_HOME", "x"),
+            ];
+            assert_eq!(dir(&home, windows), Some(Path::new("x").join("cygularity")));
+            let all = [("CYGULARITY_CACHE_DIR", "c"), ("XDG_CACHE_HOME", "x")];
+            assert_eq!(dir(&all, windows), Some(PathBuf::from("c")));
+        }
     }
 
     #[test]
