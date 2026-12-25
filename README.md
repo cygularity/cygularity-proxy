@@ -75,12 +75,12 @@ Example Claude Code hook config (`.claude/settings.json`):
 | `--mode` | `CYGULARITY_MODE` | `monitor` (default) or `enforce` |
 | `--key` | `CYGULARITY_API_KEY` | Workspace key. Optional; without it the proxy runs fully offline. |
 | `--api-url` | `CYGULARITY_API_URL` | Control-plane URL |
-| `--actor` | `CYGULARITY_ACTOR` | Identity recorded on events (default `$USER`) |
+| `--actor` | `CYGULARITY_ACTOR` | Identity recorded on events (default `$USER`, or `%USERNAME%` on Windows) |
 | `--rules` | `CYGULARITY_RULES` | Add your own rules from a JSON file (see "Your own rules" below) |
 | `--audit-log` | `CYGULARITY_AUDIT_LOG` | Append sanitized events to a hash-chained JSONL audit log (see below) |
 | `--workspace-salt` | `CYGULARITY_WORKSPACE_SALT` | Override the salt for target hashes (normally comes from the workspace policy) |
 | | `CYGULARITY_POLICY_PUBKEY` | Extra trusted policy-signing keys, `key_id:base64[,...]` (dev / self-hosted) |
-| | `CYGULARITY_CACHE_DIR` | Cache location (default `~/.cache/cygularity`) |
+| | `CYGULARITY_CACHE_DIR` | Cache location (default `~/.cache/cygularity`; on Windows `%USERPROFILE%\.cache\cygularity`) |
 
 The mode is chosen in this order: `--mode` / `CYGULARITY_MODE` if set, then the workspace mode from the dashboard (only if the plan includes blocking), then `monitor`.
 

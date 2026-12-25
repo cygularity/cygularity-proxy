@@ -28,7 +28,7 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - run: cargo fmt --check
       - run: cargo clippy --all-targets --locked -- -D warnings
-      # The end-to-end tests drive Unix tools (cat, sh); Windows builds and lints only.
+      # Most end-to-end tests drive Unix tools (cat, sh); Windows runs the ones that don't.
       - if: runner.os != 'Windows'
         run: cargo test --locked
       # The <1ms evaluation promise is checked against an optimized build.
@@ -36,7 +36,8 @@ jobs:
         name: Policy evaluation is under 1ms (release build)
         run: cargo test --release --locked --lib policy::tests::evaluation_is_sub_millisecond
       - if: runner.os == 'Windows'
-        run: cargo build --locked
+        run: |
+          cargo test --locked --lib cache:: && cargo test --locked --test home
 
   packaging:
     runs-on: ubuntu-latest

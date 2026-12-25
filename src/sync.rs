@@ -161,6 +161,29 @@ impl Background {
     }
 }
 
+/// Windows children inherit every inheritable handle, including the stdout pipe
+/// an agent gave us: it would then wait for the background sync, not just for
+/// `hook`. Also keep the sync from opening a console window or getting Ctrl+C.
+#[cfg(windows)]
+fn detach_on_windows(cmd: &mut std::process::Command) {
+    use std::os::windows::io::AsRawHandle;
+    use std::os::windows::process::CommandExt;
+    use windows_sys::Win32::Foundation::{HANDLE_FLAG_INHERIT, SetHandleInformation};
+    use windows_sys::Win32::System::Threading::{CREATE_NEW_PROCESS_GROUP, CREATE_NO_WINDOW};
+
+    for h in [
+        std::io::stdin().as_raw_handle(),
+        std::io::stdout().as_raw_handle(),
+        std::io::stderr().as_raw_handle(),
+    ] {
+        // SAFETY: only changes a flag on our own std handles; a null or invalid
+        // handle makes the call fail, which is harmless. `exec` still passes its
+        // stdio on: std duplicates inherited handles as inheritable.
+        unsafe { SetHandleInformation(h, HANDLE_FLAG_INHERIT, 0) };
+    }
+    cmd.creation_flags(CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP);
+}
+
 /// For short-lived commands (`exec`, `hook`): if no sync ran in the last 30s,
 /// spawn a detached `cygularity sync --quiet` so policy refresh and telemetry
 /// upload never add latency. The API key travels via environment, not argv
@@ -172,7 +195,10 @@ pub fn spawn_background_sync(cache: &Cache, api_key: &str, api_url: &str) {
     let Ok(exe) = std::env::current_exe() else {
         return;
     };
-    let _ = std::process::Command::new(exe)
+    let mut cmd = std::process::Command::new(exe);
+    #[cfg(windows)]
+    detach_on_windows(&mut cmd);
+    let _ = cmd
         .args(["sync", "--quiet"])
         .env("CYGULARITY_API_KEY", api_key)
         .env("CYGULARITY_API_URL", api_url)

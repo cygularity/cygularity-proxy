@@ -158,6 +158,10 @@ enum Cmd {
     },
 }
 
+/// An API key is set but there is nowhere to keep the policy and events.
+const NO_CACHE: &str = "no usable data folder, so workspace rules and event upload are off \
+     (set CYGULARITY_CACHE_DIR to a writable folder)";
+
 struct Ctx {
     api_key: Option<String>,
     api_url: String,
@@ -204,6 +208,7 @@ fn run(cli: Cli) -> Result<i32> {
         .actor
         .clone()
         .or_else(|| std::env::var("USER").ok())
+        .or_else(|| std::env::var("USERNAME").ok()) // Windows
         .unwrap_or_else(|| "unknown".into());
     let api_key = cli.api_key.clone().filter(|k| !k.trim().is_empty());
     let ctx = Ctx {
@@ -333,6 +338,9 @@ where
             None
         }
     };
+    if client.is_some() && ctx.cache.is_none() {
+        eprintln!("[cygularity] warning: {NO_CACHE}");
+    }
     match (client, &ctx.cache) {
         (Some(client), Some(cache)) => {
             let (sink, rx) = telemetry::channel(Some(cache));
@@ -357,7 +365,11 @@ where
 async fn run_sync(fw: Firewall, ctx: &Ctx, quiet: bool) -> Result<i32> {
     let (Some(client), Some(cache)) = (ctx.client()?, &ctx.cache) else {
         if !quiet {
-            eprintln!("cygularity: no API key configured (set CYGULARITY_API_KEY or --key)");
+            if ctx.api_key.is_some() {
+                eprintln!("cygularity: {NO_CACHE}");
+            } else {
+                eprintln!("cygularity: no API key configured (set CYGULARITY_API_KEY or --key)");
+            }
         }
         return Ok(1);
     };
@@ -577,6 +589,9 @@ fn status(
             b.entitlements.classifier_sidecar
         ),
         None => println!("policy:        baseline only (no verified cached policy)"),
+    }
+    if ctx.api_key.is_some() && ctx.cache.is_none() {
+        println!("warning:       {NO_CACHE}");
     }
     println!(
         "active rules:  {} (list them with `cygularity rules`)",
