@@ -10,7 +10,7 @@ fn run(args: &[&str], mode: &str, stdin: &[u8]) -> Output {
     let mut child = Command::new(BIN)
         .args(args)
         .env("CYGULARITY_MODE", mode)
-        .env_remove("CYGULARITY_API_KEY")
+        .env("CYGULARITY_API_KEY", "")
         .env_remove("CYGULARITY_AUDIT_LOG")
         .env_remove("CYGULARITY_RULES")
         .stdin(Stdio::piped())
@@ -151,7 +151,7 @@ fn audit_log_contains_only_sanitized_events() {
             "cat",
         ])
         .env_remove("CYGULARITY_MODE")
-        .env_remove("CYGULARITY_API_KEY")
+        .env("CYGULARITY_API_KEY", "")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -188,7 +188,7 @@ fn mcp_sigterm_stops_server() {
     let pattern = format!("^sleep {secs}$");
     let mut child = Command::new(BIN)
         .args(["mcp", "--", "sh", "-c", &format!("exec sleep {secs}")])
-        .env_remove("CYGULARITY_API_KEY")
+        .env("CYGULARITY_API_KEY", "")
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -239,7 +239,7 @@ fn parallel_hooks_build_one_chain_and_verify_ledger_checks_it() {
             let mut c = Command::new(BIN)
                 .args(["--audit-log", &log_s, "hook"])
                 .env("CYGULARITY_MODE", "enforce")
-                .env_remove("CYGULARITY_API_KEY")
+                .env("CYGULARITY_API_KEY", "")
                 .stdin(Stdio::piped())
                 .stdout(Stdio::null())
                 .stderr(Stdio::piped())
@@ -367,7 +367,7 @@ fn http_curl(mode: &str, audit: &std::path::Path, curl_args: &[&str]) -> Output 
         ])
         .args(curl_args)
         .env("CYGULARITY_MODE", mode)
-        .env_remove("CYGULARITY_API_KEY")
+        .env("CYGULARITY_API_KEY", "")
         .output()
         .unwrap()
 }
@@ -522,7 +522,7 @@ fn http_sets_proxy_env_for_the_child_only_and_stops_with_it() {
             r#"printf '%s|%s|%s' "$http_proxy" "$HTTPS_PROXY" "$NO_PROXY""#,
         ])
         .env("NO_PROXY", "corp.internal")
-        .env_remove("CYGULARITY_API_KEY")
+        .env("CYGULARITY_API_KEY", "")
         .output()
         .unwrap();
     assert!(o.status.success(), "{o:?}");
@@ -545,7 +545,7 @@ fn http_refuses_to_bypass_an_unsupported_upstream_proxy() {
     let o = Command::new(BIN)
         .args(["http", "--", "sh", "-c", "echo SHOULD-NOT-RUN"])
         .env("HTTPS_PROXY", "socks5://bob:hunter2@corp.example:1080")
-        .env_remove("CYGULARITY_API_KEY")
+        .env("CYGULARITY_API_KEY", "")
         .output()
         .unwrap();
     assert_eq!(o.status.code(), Some(1), "{o:?}");
@@ -592,7 +592,7 @@ fn rules_lists_builtin_and_local_rules() {
         assert!(out.contains(id), "{id} listed: {out}");
     }
     assert!(
-        out.contains("18 active: 18 built-in, 0 workspace, 0 local"),
+        out.contains("19 active: 19 built-in, 0 workspace, 0 local"),
         "{out}"
     );
     assert!(out.contains("mode: monitor"), "{out}");
@@ -608,7 +608,7 @@ fn rules_lists_builtin_and_local_rules() {
     let out = String::from_utf8_lossy(&o.stdout);
     assert!(out.contains("acme.no_payments_delete"), "{out}");
     assert!(
-        out.contains("19 active: 18 built-in, 0 workspace, 1 local"),
+        out.contains("20 active: 19 built-in, 0 workspace, 1 local"),
         "{out}"
     );
     assert!(

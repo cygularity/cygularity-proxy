@@ -22,7 +22,7 @@ const CHANNEL_CAPACITY: usize = 1024;
 /// Non-blocking sink feeding the in-process batcher; overflows go to the spool.
 pub struct ChannelSink {
     tx: mpsc::Sender<SanitizedEvent>,
-    overflow: Option<JsonlFileSink>,
+    overflow: Option<SpoolSink>,
 }
 
 impl EventSink for ChannelSink {
@@ -35,8 +35,22 @@ impl EventSink for ChannelSink {
     }
 }
 
-pub fn spool_sink(cache: &Cache) -> Option<JsonlFileSink> {
-    JsonlFileSink::open(&cache.spool_path(), Some(SPOOL_MAX_BYTES)).ok()
+/// Appends to the spool. Opens it for every event, under the spool lock: a file
+/// kept open could be claimed, read and deleted by an uploader before the write.
+pub struct SpoolSink(Cache);
+
+impl EventSink for SpoolSink {
+    fn emit(&self, ev: &SanitizedEvent) {
+        self.0.with_spool_lock(|| {
+            if let Ok(s) = JsonlFileSink::open(&self.0.spool_path(), Some(SPOOL_MAX_BYTES)) {
+                s.emit(ev);
+            }
+        });
+    }
+}
+
+pub fn spool_sink(cache: &Cache) -> SpoolSink {
+    SpoolSink(cache.clone())
 }
 
 pub fn channel(cache: Option<&Cache>) -> (ChannelSink, mpsc::Receiver<SanitizedEvent>) {
@@ -44,14 +58,14 @@ pub fn channel(cache: Option<&Cache>) -> (ChannelSink, mpsc::Receiver<SanitizedE
     (
         ChannelSink {
             tx,
-            overflow: cache.and_then(spool_sink),
+            overflow: cache.map(spool_sink),
         },
         rx,
     )
 }
 
 fn spool_events(cache: Option<&Cache>, events: &[SanitizedEvent]) {
-    if let Some(sink) = cache.and_then(spool_sink) {
+    if let Some(sink) = cache.map(spool_sink) {
         events.iter().for_each(|e| sink.emit(e));
     }
 }
@@ -205,6 +219,9 @@ pub async fn flush_spool(client: &CloudClient, cache: &Cache) -> usize {
             spool_events(Some(cache), rest);
         }
         let _ = fs::remove_file(&path);
+    }
+    if failed || sent > 0 {
+        cache.set_upload_failed(failed);
     }
     sent
 }

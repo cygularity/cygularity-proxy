@@ -10,15 +10,19 @@ pub mod adapter;
 pub mod bundle;
 pub mod cache;
 pub mod cloud;
+pub mod credentials;
 pub mod event;
 pub mod exec;
+pub mod file_edit;
 pub mod hook;
 pub mod http;
 pub mod ledger;
 pub mod mcp;
+pub mod ojson;
 pub mod policy;
 pub mod rules;
 pub mod sanitize;
+pub mod setup;
 pub mod sink;
 pub mod sync;
 pub mod telemetry;
@@ -207,6 +211,8 @@ mod tests {
             summary: String::new(),
             host: None,
             context: String::new(),
+            agent: None,
+            edit: None,
         }
     }
 

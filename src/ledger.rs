@@ -471,6 +471,7 @@ mod tests {
             verdict: Verdict::Flag,
             matched_rule: None,
             mode: Mode::Monitor,
+            agent: None,
         }
     }
 

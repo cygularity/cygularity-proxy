@@ -323,6 +323,8 @@ pub fn connect_event(actor: &str, host: &str, port: u16) -> Option<ActionEvent> 
         summary: sanitize::connect_summary(&host, port),
         host: Some(host),
         context: String::new(),
+        agent: None,
+        edit: None,
     })
 }
 
@@ -363,6 +365,8 @@ pub fn request_event(
         summary: sanitize::http_summary(method, &host, uri.port_u16(), default_port, path),
         host: Some(host),
         context,
+        agent: None,
+        edit: None,
     })
 }
 

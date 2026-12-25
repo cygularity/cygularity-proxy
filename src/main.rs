@@ -1,3 +1,5 @@
+mod setup_cli;
+
 use std::io::Read;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -9,6 +11,7 @@ use cygularity::Firewall;
 use cygularity::bundle::TrustedKeys;
 use cygularity::cache::{self, Cache};
 use cygularity::cloud::CloudClient;
+use cygularity::credentials;
 use cygularity::ledger::{self, ChainedJsonlSink, VerifyOptions};
 use cygularity::policy::{Effect, Mode};
 use cygularity::rules::{self, RuleSource};
@@ -18,6 +21,7 @@ use cygularity::telemetry;
 
 const AFTER_HELP: &str = "\
 Examples:
+  cygularity setup                                  check what Claude Code, Codex or Cursor do
   cygularity rules                                  see which rules are active
   cygularity exec -- npm test                       check a command, then run it
   cygularity --mode enforce exec -- ./deploy.sh     block, not just warn
@@ -29,6 +33,8 @@ Without an API key everything runs offline on the built-in rules, in monitor
 mode (flags, never blocks). See `cygularity <command> --help` for details.
 
 Docs: https://github.com/cygularity/cygularity-proxy#readme";
+
+const DEFAULT_API_URL: &str = "https://api.cygularity.com";
 
 /// Max hook payload we read from stdin (fail-open beyond this).
 const MAX_HOOK_INPUT: u64 = 8 * 1024 * 1024;
@@ -57,13 +63,10 @@ struct Cli {
     )]
     api_key: Option<String>,
 
-    #[arg(
-        long,
-        env = "CYGULARITY_API_URL",
-        global = true,
-        default_value = "https://api.cygularity.com"
-    )]
-    api_url: String,
+    /// Control plane to use. Without it: the one saved with the key, otherwise
+    /// https://api.cygularity.com.
+    #[arg(long, env = "CYGULARITY_API_URL", global = true)]
+    api_url: Option<String>,
 
     /// Identity recorded on events (defaults to $USER).
     #[arg(long, env = "CYGULARITY_ACTOR", global = true)]
@@ -110,8 +113,21 @@ enum Cmd {
         #[arg(last = true, required = true)]
         command: Vec<String>,
     },
-    /// Agent PreToolUse hook: reads hook JSON on stdin.
-    Hook,
+    /// Add the hook to Claude Code, Codex or Cursor (or remove it).
+    ///
+    /// Asks which agents, where it applies and whether to block, shows the
+    /// change, then edits the agent's settings file. Keeps your other settings
+    /// and saves a copy of the old file. For scripts: --yes.
+    Setup(setup_cli::SetupArgs),
+    /// Agent hook: reads one hook payload on stdin. `setup` installs it.
+    Hook {
+        /// Which agent runs this hook; recorded on events.
+        #[arg(long, value_enum)]
+        agent: Option<cygularity::hook::Agent>,
+        /// Keep the default local audit log (unless --audit-log names one).
+        #[arg(long)]
+        log: bool,
+    },
     /// Run a command behind a local HTTP proxy: cygularity http -- <command...>
     ///
     /// The command gets HTTP(S)_PROXY pointing at a proxy on 127.0.0.1 that
@@ -126,6 +142,9 @@ enum Cmd {
     Sync {
         #[arg(long)]
         quiet: bool,
+        /// Used by `hook` and `exec` right after a flagged or blocked action.
+        #[arg(long, hide = true)]
+        soon: bool,
     },
     /// List the active rules: built-in, workspace and local.
     ///
@@ -165,6 +184,10 @@ const NO_CACHE: &str = "no usable data folder, so workspace rules and event uplo
 struct Ctx {
     api_key: Option<String>,
     api_url: String,
+    /// The key came from the file `setup` wrote.
+    key_saved: bool,
+    /// A key is saved but could not be read.
+    key_error: Option<String>,
     cache: Option<Cache>,
     keys: TrustedKeys,
 }
@@ -183,7 +206,17 @@ impl Ctx {
 }
 
 fn main() {
-    let cli = Cli::parse();
+    let cli = Cli::try_parse().unwrap_or_else(|e| {
+        let _ = e.print();
+        // Agents take exit code 2 from a hook as "block". A bad option (say, an
+        // older binary with newer settings) must not block every action.
+        let is_hook = std::env::args_os().any(|a| a == "hook");
+        std::process::exit(if is_hook && e.exit_code() != 0 {
+            1
+        } else {
+            e.exit_code()
+        });
+    });
     let code = match run(cli) {
         Ok(c) => c,
         Err(e) => {
@@ -210,11 +243,34 @@ fn run(cli: Cli) -> Result<i32> {
         .or_else(|| std::env::var("USER").ok())
         .or_else(|| std::env::var("USERNAME").ok()) // Windows
         .unwrap_or_else(|| "unknown".into());
-    let api_key = cli.api_key.clone().filter(|k| !k.trim().is_empty());
+    let given_key = cli.api_key.clone().filter(|k| !k.trim().is_empty());
+    let given_url = cli.api_url.clone().filter(|u| !u.trim().is_empty());
+    if let Cmd::Setup(args) = cli.command {
+        return setup_cli::run(args, given_key, given_url);
+    }
+    // A key that is set but empty means "stay offline", not "use the saved one".
+    let (mut key_saved, mut key_error) = (false, None);
+    let mut api_key = given_key;
+    let mut saved_url = None;
+    if cli.api_key.is_none() {
+        match credentials::load() {
+            Ok(Some(c)) => {
+                key_saved = true;
+                api_key = Some(c.api_key);
+                saved_url = c.api_url;
+            }
+            Ok(None) => {}
+            Err(e) => key_error = Some(e.to_string()),
+        }
+    }
     let ctx = Ctx {
         cache: api_key.as_deref().and_then(Cache::for_key),
         api_key,
-        api_url: cli.api_url.clone(),
+        api_url: given_url
+            .or(saved_url)
+            .unwrap_or_else(|| DEFAULT_API_URL.into()),
+        key_saved,
+        key_error,
         keys: TrustedKeys::load(),
     };
 
@@ -243,7 +299,11 @@ fn run(cli: Cli) -> Result<i32> {
             }
         }
     }
-    if let Some(p) = &cli.audit_log {
+    let default_log = match (&cli.audit_log, &cli.command) {
+        (None, Cmd::Hook { log: true, .. }) => credentials::default_audit_log(),
+        _ => None,
+    };
+    if let Some(p) = cli.audit_log.as_ref().or(default_log.as_ref()) {
         match ChainedJsonlSink::open(p) {
             Ok(s) => fw = fw.with_sink(Box::new(s)),
             Err(e) => eprintln!(
@@ -264,15 +324,21 @@ fn run(cli: Cli) -> Result<i32> {
                 }
             }
         }
-        Cmd::Hook => {
-            // stderr of a successful hook is noise for the agent; stay quiet.
+        Cmd::Setup(_) => Ok(2), // handled above
+        Cmd::Hook { agent, .. } => {
+            // stderr of a successful hook is noise for the agent; stay quiet
+            // unless the action could not be checked.
             let fw = short_lived(fw, &ctx);
             let mut buf = Vec::new();
             let _ = std::io::stdin().take(MAX_HOOK_INPUT).read_to_end(&mut buf);
-            if let Some(out) = cygularity::hook::handle_input(&fw, &buf) {
+            let reply = cygularity::hook::handle_input(&fw, agent, &buf);
+            if let Some(w) = reply.warning {
+                eprintln!("{w}");
+            }
+            if let Some(out) = reply.stdout {
                 println!("{out}");
             }
-            Ok(0)
+            Ok(reply.code)
         }
         Cmd::Mcp { command } => {
             let rt = tokio::runtime::Runtime::new().context("starting runtime")?;
@@ -290,9 +356,9 @@ fn run(cli: Cli) -> Result<i32> {
                 |fw| cygularity::http::run(fw, &command),
             ))
         }
-        Cmd::Sync { quiet } => {
+        Cmd::Sync { quiet, soon } => {
             let rt = tokio::runtime::Runtime::new().context("starting runtime")?;
-            rt.block_on(run_sync(fw, &ctx, quiet))
+            rt.block_on(run_sync(fw, &ctx, quiet, soon))
         }
         Cmd::Rules { json } => Ok(list_rules(
             &fw,
@@ -303,6 +369,7 @@ fn run(cli: Cli) -> Result<i32> {
         )),
         Cmd::Status => {
             status(&fw, &ctx, cli.mode, cli.rules_file.as_deref());
+            setup_cli::print_status();
             Ok(0)
         }
         Cmd::VerifyLedger { .. } => Ok(2), // handled above
@@ -313,13 +380,15 @@ fn run(cli: Cli) -> Result<i32> {
 /// background sync. No network on the hot path.
 fn short_lived(mut fw: Firewall, ctx: &Ctx) -> Firewall {
     if let Some(cache) = &ctx.cache {
-        if let Some(spool) = telemetry::spool_sink(cache) {
-            fw = fw.with_sink(Box::new(spool));
+        fw = fw.with_sink(Box::new(telemetry::spool_sink(cache)));
+        if let Some(key) = &ctx.api_key {
+            fw = fw.with_sink(Box::new(sync::BackgroundSync {
+                cache: cache.clone(),
+                api_key: key.clone(),
+                api_url: ctx.api_url.clone(),
+            }));
         }
         sync::load_cached(&fw, cache, &ctx.keys);
-        if let Some(key) = &ctx.api_key {
-            sync::spawn_background_sync(cache, key, &ctx.api_url);
-        }
     }
     fw
 }
@@ -362,7 +431,7 @@ where
     }
 }
 
-async fn run_sync(fw: Firewall, ctx: &Ctx, quiet: bool) -> Result<i32> {
+async fn run_sync(fw: Firewall, ctx: &Ctx, quiet: bool, soon: bool) -> Result<i32> {
     let (Some(client), Some(cache)) = (ctx.client()?, &ctx.cache) else {
         if !quiet {
             if ctx.api_key.is_some() {
@@ -374,6 +443,10 @@ async fn run_sync(fw: Firewall, ctx: &Ctx, quiet: bool) -> Result<i32> {
         return Ok(1);
     };
     sync::load_cached(&fw, cache, &ctx.keys);
+    if soon {
+        sync::upload_soon(&fw, &client, cache, &ctx.keys).await;
+        return Ok(0);
+    }
     let result = sync::sync_once(&fw, &client, cache, &ctx.keys).await;
     let uploaded = telemetry::flush_spool(&client, cache).await;
     if quiet {
@@ -574,9 +647,19 @@ fn status(
             } else {
                 "unrecognised format"
             };
-            println!("api key:       configured ({kind})");
+            let from = if ctx.key_saved {
+                ", saved by setup"
+            } else {
+                ""
+            };
+            println!("api key:       configured ({kind}{from})");
         }
         None => println!("api key:       not configured (offline, baseline rules)"),
+    }
+    if let Some(e) = &ctx.key_error {
+        println!(
+            "warning:       the saved API key could not be read ({e}); run `cygularity setup`"
+        );
     }
     println!("api url:       {}", ctx.api_url);
     match &bundle {

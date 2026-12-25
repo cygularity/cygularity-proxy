@@ -52,6 +52,11 @@ pub struct ActionEvent {
     /// Extra text rules may match but which is neither hashed nor sent, such
     /// as HTTP request headers. Empty for most protocols.
     pub context: String,
+    /// Which AI agent asked, when known (hook events).
+    pub agent: Option<&'static str>,
+    /// Set when the action only saves text to a file. `target` still holds
+    /// everything; built-in command and path rules look at this instead.
+    pub edit: Option<crate::file_edit::FileEdit>,
 }
 
 /// Outcome of policy evaluation.
@@ -86,6 +91,10 @@ pub struct SanitizedEvent {
     pub verdict: Verdict,
     pub matched_rule: Option<String>,
     pub mode: Mode,
+    /// Agent slug such as `claude-code`. Omitted (not `null`) when unknown, so
+    /// audit-log entries without it keep the shape and hash they always had.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent: Option<String>,
 }
 
 impl SanitizedEvent {
@@ -100,6 +109,7 @@ impl SanitizedEvent {
             verdict: d.verdict,
             matched_rule: d.matched_rule.clone(),
             mode,
+            agent: ev.agent.map(str::to_string),
         }
     }
 }

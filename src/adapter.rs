@@ -44,6 +44,8 @@ pub fn tool_call(actor: &str, protocol: Protocol, tool: &str, args: &Value) -> A
         summary,
         host: None,
         context: String::new(),
+        agent: None,
+        edit: None,
     }
 }
 
@@ -57,6 +59,8 @@ pub fn shell_command(actor: &str, protocol: Protocol, action: &str, command: &st
         summary: shell_summary(command),
         host: None,
         context: String::new(),
+        agent: None,
+        edit: None,
     }
 }
 
