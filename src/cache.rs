@@ -7,6 +7,7 @@
 //!     spool.jsonl                  sanitized events awaiting upload
 //!     spool.lock                   held while the spool is written or claimed
 //!     last_sync                    marker; mtime throttles background syncs
+//!     policy_checked               marker; mtime is when a policy check last finished
 //!     upload_pending               marker; an upload is about to start
 //!     upload_failed                marker; mtime delays the next prompt upload
 //! ```
@@ -143,6 +144,19 @@ impl Cache {
             return false;
         }
         write_private(&p, b"").is_ok()
+    }
+
+    /// A policy check finished less than `within` ago. Ask before loading the
+    /// cached bundle: the marker is written after the bundle, so a bundle
+    /// loaded later is at least as new as the check.
+    pub fn policy_checked(&self, within: Duration) -> bool {
+        younger_than(&self.dir.join("policy_checked"), within)
+    }
+
+    /// Call only once the check has finished. Marking it earlier would let an
+    /// action that runs at the same time go ahead with the old rules.
+    pub fn set_policy_checked(&self) {
+        let _ = write_private(&self.dir.join("policy_checked"), b"");
     }
 
     /// True if the caller should start an upload now. False while one that has

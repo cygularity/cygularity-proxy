@@ -183,7 +183,7 @@ With an API key the proxy makes two kinds of outbound HTTPS call. The cloud neve
 
 - **Policy sync** (`GET /v1/policies/sync`, every 30s): the response is a bundle signed with Ed25519. The proxy applies it only if the signature verifies against a trusted key and the version is not older than the one it already has. Verified bundles are cached, so the proxy keeps enforcing them offline. If anything fails (network, auth, signature, parsing), the current rules stay in place.
 - **Telemetry** (`POST /v1/telemetry/events`): only sanitized events are sent, every 3s or 20 events. While the control plane is unreachable, events are kept in a size-capped local spool and uploaded later.
-- `mcp` and `http` do both in the background. `exec` and `hook` never touch the network on the hot path. They use the cached policy, spool events and upload them from a detached `cygularity sync`: flagged and blocked actions within a second or so, allowed ones with the next action once 30s have passed since the last sync.
+- `mcp` and `http` do both in the background. `exec` and `hook` use the cached policy. If it was last checked more than 30s ago, they first ask for a newer one, waiting at most half a second, so a change in the dashboard also applies to the first action after a break. If there is no answer in time, the cached policy decides. They spool events and upload them from a detached `cygularity sync`: flagged and blocked actions within a second or so, allowed ones with the next action once 30s have passed since the last sync.
 - The API key is sent only over HTTPS (plain HTTP is allowed for `localhost` only), and redirects are never followed.
 
 ## Extension points
