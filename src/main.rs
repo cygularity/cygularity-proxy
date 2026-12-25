@@ -1,3 +1,11 @@
+/// `println!` that ignores a reader that has gone away (`cygularity rules | head`).
+/// `println!` panics there, which would also hide the command's own exit code.
+macro_rules! outln {
+    ($($arg:tt)*) => {
+        $crate::write_line(format_args!($($arg)*))
+    };
+}
+
 mod setup_cli;
 
 use std::io::{IsTerminal, Read};
@@ -18,6 +26,16 @@ use cygularity::rules::{self, RuleSource};
 use cygularity::sink::StderrSink;
 use cygularity::sync::{self, Background, SyncOutcome};
 use cygularity::telemetry;
+
+fn write_line(line: std::fmt::Arguments) {
+    use std::io::Write;
+    match writeln!(std::io::stdout(), "{line}") {
+        Err(e) if e.kind() != std::io::ErrorKind::BrokenPipe => {
+            panic!("failed printing to stdout: {e}")
+        }
+        _ => {}
+    }
+}
 
 const AFTER_HELP: &str = "\
 Examples:
@@ -461,7 +479,7 @@ async fn run_sync(fw: Firewall, ctx: &Ctx, quiet: bool, soon: bool) -> Result<i3
         return Ok(if result.is_ok() { 0 } else { 1 });
     }
     match result {
-        Ok(SyncOutcome::Unchanged) => println!(
+        Ok(SyncOutcome::Unchanged) => outln!(
             "policy: up to date (version {})",
             fmt_version(fw.applied_version())
         ),
@@ -469,16 +487,16 @@ async fn run_sync(fw: Firewall, ctx: &Ctx, quiet: bool, soon: bool) -> Result<i3
             version,
             rule_errors,
         }) => {
-            println!("policy: updated to version {version}");
+            outln!("policy: updated to version {version}");
             for e in rule_errors {
-                println!("  skipped invalid rule: {e}");
+                outln!("  skipped invalid rule: {e}");
             }
         }
         Err(e) => {
-            println!("policy: sync failed, keeping current rules: {e:#}");
+            outln!("policy: sync failed, keeping current rules: {e:#}");
         }
     }
-    println!("telemetry: uploaded {uploaded} spooled events");
+    outln!("telemetry: uploaded {uploaded} spooled events");
     Ok(0)
 }
 
@@ -495,9 +513,9 @@ fn verify_ledger(
         Ok(r) => {
             match (&r.start, &r.head) {
                 (Some((s, _)), Some((hs, hh))) => {
-                    println!("ok: {} entries (seq {s}..{hs}), head {hs}:{hh}", r.entries)
+                    outln!("ok: {} entries (seq {s}..{hs}), head {hs}:{hh}", r.entries)
                 }
-                _ => println!("ok: ledger is empty"),
+                _ => outln!("ok: ledger is empty"),
             }
             0
         }
@@ -572,7 +590,7 @@ fn list_rules(
             "local_rules_file": rules_file.map(|p| p.display().to_string()),
             "local_rule_problems": problems,
         });
-        println!("{out:#}");
+        outln!("{out:#}");
         return i32::from(!problems.is_empty());
     }
 
@@ -583,12 +601,14 @@ fn list_rules(
         .max()
         .unwrap_or(4)
         .max(4);
-    println!(
+    outln!(
         "{:<id_w$}  {:<6} {:<10} DESCRIPTION",
-        "RULE", "EFFECT", "SOURCE"
+        "RULE",
+        "EFFECT",
+        "SOURCE"
     );
     for r in engine.rules() {
-        println!(
+        outln!(
             "{:<id_w$}  {:<6} {:<10} {}",
             r.id,
             effect_name(r.effect),
@@ -597,8 +617,8 @@ fn list_rules(
         );
     }
     let count = |s: RuleSource| engine.rules().iter().filter(|r| r.source == s).count();
-    println!();
-    println!(
+    outln!("");
+    outln!(
         "{} active: {} built-in, {} workspace, {} local",
         engine.rules().len(),
         count(RuleSource::Builtin),
@@ -606,25 +626,25 @@ fn list_rules(
         count(RuleSource::Local)
     );
     if disabled > 0 {
-        println!("{disabled} built-in rule(s) switched off by the workspace policy");
+        outln!("{disabled} built-in rule(s) switched off by the workspace policy");
     }
     match mode {
-        Mode::Monitor => println!(
+        Mode::Monitor => outln!(
             "mode: monitor (block rules only flag; nothing is blocked. Use --mode enforce to block)"
         ),
-        Mode::Enforce => println!("mode: enforce (block rules block; alert rules only flag)"),
+        Mode::Enforce => outln!("mode: enforce (block rules block; alert rules only flag)"),
     }
     if let Some(p) = rules_file {
         if problems.is_empty() {
-            println!("local rules file: {} (ok)", p.display());
+            outln!("local rules file: {} (ok)", p.display());
         } else {
-            println!("local rules file: {} has problems:", p.display());
+            outln!("local rules file: {} has problems:", p.display());
             for e in &problems {
-                println!("  - {e}");
+                outln!("  - {e}");
             }
         }
     } else {
-        println!("add your own: cygularity --rules my-rules.json ... (see --help)");
+        outln!("add your own: cygularity --rules my-rules.json ... (see --help)");
     }
     i32::from(!problems.is_empty())
 }
@@ -645,7 +665,7 @@ fn status(
         (None, Some(_)) => "workspace policy",
         (None, None) => "default",
     };
-    println!("mode:          {:?} ({source})", engine.mode());
+    outln!("mode:          {:?} ({source})", engine.mode());
     match &ctx.api_key {
         Some(k) => {
             let kind = if k.starts_with("yg_live_") {
@@ -660,18 +680,16 @@ fn status(
             } else {
                 ""
             };
-            println!("api key:       configured ({kind}{from})");
+            outln!("api key:       configured ({kind}{from})");
         }
-        None => println!("api key:       not configured (offline, baseline rules)"),
+        None => outln!("api key:       not configured (offline, baseline rules)"),
     }
     if let Some(e) = &ctx.key_error {
-        println!(
-            "warning:       the saved API key could not be read ({e}); run `cygularity setup`"
-        );
+        outln!("warning:       the saved API key could not be read ({e}); run `cygularity setup`");
     }
-    println!("api url:       {}", ctx.api_url);
+    outln!("api url:       {}", ctx.api_url);
     match &bundle {
-        Some(b) => println!(
+        Some(b) => outln!(
             "policy:        version {} plan={} workspace={} blocking={} sidecar={}",
             b.version,
             b.plan,
@@ -679,12 +697,12 @@ fn status(
             b.entitlements.blocking,
             b.entitlements.classifier_sidecar
         ),
-        None => println!("policy:        baseline only (no verified cached policy)"),
+        None => outln!("policy:        baseline only (no verified cached policy)"),
     }
     if ctx.api_key.is_some() && ctx.cache.is_none() {
-        println!("warning:       {NO_CACHE}");
+        outln!("warning:       {NO_CACHE}");
     }
-    println!(
+    outln!(
         "active rules:  {} (list them with `cygularity rules`)",
         engine.rules().len()
     );
@@ -695,7 +713,7 @@ fn status(
             .filter(|r| r.source == RuleSource::Local)
             .count();
         let skipped = fw.local_rule_errors().len();
-        println!(
+        outln!(
             "local rules:   {local} from {}{}",
             p.display(),
             if skipped > 0 {
@@ -705,9 +723,9 @@ fn status(
             }
         );
     }
-    println!("signing keys:  {} trusted", ctx.keys.len());
+    outln!("signing keys:  {} trusted", ctx.keys.len());
     if let Some(c) = &ctx.cache {
-        println!("cache:         {}", c.dir().display());
-        println!("spool:         {} bytes pending upload", c.spool_len());
+        outln!("cache:         {}", c.dir().display());
+        outln!("spool:         {} bytes pending upload", c.spool_len());
     }
 }

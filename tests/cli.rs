@@ -703,3 +703,23 @@ fn help_points_users_at_rules_and_examples() {
         assert!(out.contains(s), "{s:?} in help: {out}");
     }
 }
+
+/// `cygularity rules | head` closes our output early. That must not crash us
+/// or change the exit code.
+#[test]
+fn closed_output_does_not_crash() {
+    for args in [&["rules"][..], &["status"], &["setup", "--help"]] {
+        let (reader, writer) = std::io::pipe().unwrap();
+        drop(reader);
+        let o = Command::new(BIN)
+            .args(args)
+            .env("CYGULARITY_API_KEY", "")
+            .env_remove("CYGULARITY_RULES")
+            .stdin(Stdio::null())
+            .stdout(writer)
+            .stderr(Stdio::piped())
+            .output()
+            .unwrap();
+        assert_eq!(o.status.code(), Some(0), "{args:?}: {o:?}");
+    }
+}

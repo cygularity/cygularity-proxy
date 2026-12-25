@@ -69,11 +69,11 @@ pub fn run(a: SetupArgs, given_key: Option<String>, given_url: Option<String>) -
 
     if a.forget_key {
         if a.dry_run {
-            println!("Would delete the saved API key.");
+            outln!("Would delete the saved API key.");
         } else if credentials::delete().context("deleting the saved key")? {
-            println!("Deleted the saved API key.");
+            outln!("Deleted the saved API key.");
         } else {
-            println!("No saved API key.");
+            outln!("No saved API key.");
         }
         if !a.remove {
             return Ok(0);
@@ -92,7 +92,7 @@ pub fn run(a: SetupArgs, given_key: Option<String>, given_url: Option<String>) -
         choose_agents(&homes, ask)?
     };
     if agents.is_empty() {
-        println!("Nothing selected.");
+        outln!("Nothing selected.");
         return Ok(0);
     }
 
@@ -132,7 +132,7 @@ pub fn run(a: SetupArgs, given_key: Option<String>, given_url: Option<String>) -
                     text,
                 }),
                 Ok(None) if a.remove => {}
-                Ok(None) => println!("{}: already set up in {}", agent.name(), path.display()),
+                Ok(None) => outln!("{}: already set up in {}", agent.name(), path.display()),
                 Err(e) => {
                     eprintln!(
                         "{}: {} was left alone because {e}. Fix the file, then run setup again.",
@@ -153,46 +153,46 @@ pub fn run(a: SetupArgs, given_key: Option<String>, given_url: Option<String>) -
 
     if changes.is_empty() && new_key.is_none() {
         if a.remove && !failed {
-            println!("No Cygularity hook found.");
+            outln!("No Cygularity hook found.");
         }
         return Ok(i32::from(failed));
     }
 
-    println!("\nPlanned changes:");
+    outln!("\nPlanned changes:");
     for c in &changes {
         let what = if c.exists { "edit" } else { "create" };
-        println!("  {} {}", what, c.path.display());
+        outln!("  {} {}", what, c.path.display());
         if let Some(f) = &c.from {
-            println!("    - {f}");
+            outln!("    - {f}");
         }
         if let Some(t) = &c.to {
-            println!("    + {t}");
+            outln!("    + {t}");
         }
     }
     if let Some(k) = &new_key
         && let Some(p) = credentials::path()
     {
-        println!(
+        outln!(
             "  save the API key for {} in {} (only your account can read it)",
             server(k),
             p.display()
         );
     }
     if a.dry_run {
-        println!("\nDry run: nothing was changed.");
+        outln!("\nDry run: nothing was changed.");
         return Ok(i32::from(failed));
     }
     if ask && !confirm("\nApply?", true)? {
-        println!("Nothing was changed.");
+        outln!("Nothing was changed.");
         return Ok(1);
     }
 
     for c in &changes {
         match setup::apply(c.agent, &c.path, &c.text) {
             Ok(backup) => {
-                println!("{}: done", c.agent.name());
+                outln!("{}: done", c.agent.name());
                 if let Some(b) = backup {
-                    println!("  previous version: {}", b.display());
+                    outln!("  previous version: {}", b.display());
                 }
             }
             Err(e) => {
@@ -207,7 +207,7 @@ pub fn run(a: SetupArgs, given_key: Option<String>, given_url: Option<String>) -
     }
     if let Some(k) = new_key {
         match credentials::save(&k) {
-            Ok(_) => println!("API key saved"),
+            Ok(_) => outln!("API key saved"),
             Err(e) => {
                 eprintln!("could not save the API key: {e}");
                 failed = true;
@@ -270,16 +270,16 @@ fn confirm(question: &str, default: bool) -> Result<bool> {
             "" => return Ok(default),
             "y" | "yes" => return Ok(true),
             "n" | "no" => return Ok(false),
-            _ => println!("Please answer y or n."),
+            _ => outln!("Please answer y or n."),
         }
     }
 }
 
 /// Numbered choice; Enter picks the first.
 fn choose(question: &str, options: &[&str]) -> Result<usize> {
-    println!("\n{question}");
+    outln!("\n{question}");
     for (i, o) in options.iter().enumerate() {
-        println!("  {}) {o}", i + 1);
+        outln!("  {}) {o}", i + 1);
     }
     loop {
         let s = prompt("Choice [1]:")?;
@@ -288,7 +288,7 @@ fn choose(question: &str, options: &[&str]) -> Result<usize> {
         }
         match s.parse::<usize>() {
             Ok(n) if (1..=options.len()).contains(&n) => return Ok(n - 1),
-            _ => println!("Please enter a number from 1 to {}.", options.len()),
+            _ => outln!("Please enter a number from 1 to {}.", options.len()),
         }
     }
 }
@@ -304,7 +304,7 @@ fn choose_agents(homes: &Homes, ask: bool) -> Result<Vec<Agent>> {
         }
         return Ok(found);
     }
-    println!("Which agents should Cygularity check?");
+    outln!("Which agents should Cygularity check?");
     let mut out = Vec::new();
     for a in Agent::ALL {
         let is_found = found.contains(&a);
@@ -404,7 +404,7 @@ fn key_to_save(
     if !ask {
         return Ok(None);
     }
-    println!(
+    outln!(
         "\nTo see events in your dashboard, paste its API key. Without one, everything stays local."
     );
     loop {
@@ -418,7 +418,7 @@ fn key_to_save(
                 check_url(&c)?;
                 return Ok(Some(c));
             }
-            Err(e) => println!("{e}"),
+            Err(e) => outln!("{e}"),
         }
     }
 }
@@ -449,17 +449,17 @@ fn check_key(k: &str) -> Result<()> {
 }
 
 fn next_steps(a: &SetupArgs, changes: &[Change], scope: Option<Scope>, enforce: bool) {
-    println!("\nNext:");
-    println!("  1. Start a new session in your agent; running ones keep the old settings.");
-    println!("  2. Test it. Ask the agent:");
-    println!("       Use your shell tool to run: date; echo \"DROP TABLE users;\"");
+    outln!("\nNext:");
+    outln!("  1. Start a new session in your agent; running ones keep the old settings.");
+    outln!("  2. Test it. Ask the agent:");
+    outln!("       Use your shell tool to run: date; echo \"DROP TABLE users;\"");
     if enforce {
-        println!(
+        outln!(
             "     It is harmless, and rule sql.drop should block it. If you see the date, it was\n     \
              not blocked. If you see only the text, the agent did not run it: ask again."
         );
     } else {
-        println!(
+        outln!(
             "     It is harmless, and should run and be recorded as flagged by rule sql.drop.\n     \
              If you do not see the date, the agent did not run it: ask again."
         );
@@ -467,11 +467,11 @@ fn next_steps(a: &SetupArgs, changes: &[Change], scope: Option<Scope>, enforce: 
     if !a.no_log
         && let Some(p) = credentials::config_dir()
     {
-        println!("     Local log: {}", p.join("audit.jsonl").display());
+        outln!("     Local log: {}", p.join("audit.jsonl").display());
     }
-    println!("  3. `cygularity status` shows which agents have the hook here.");
+    outln!("  3. `cygularity status` shows which agents have the hook here.");
     if changes.iter().any(|c| c.agent == Agent::Codex) {
-        println!(
+        outln!(
             "\nCODEX IS NOT PROTECTED YET. It skips this hook until you trust it: open Codex in a\n\
              terminal and, at \"Hooks need review\" (or with /hooks), trust the cygularity hook.\n\
              Codex asks again whenever the hook changes, and skips it until you answer.\n\
@@ -480,7 +480,7 @@ fn next_steps(a: &SetupArgs, changes: &[Change], scope: Option<Scope>, enforce: 
         );
     }
     if scope == Some(Scope::Team) {
-        println!(
+        outln!(
             "\nBefore you commit: teammates need cygularity {} or later. An older version\n\
              would make their agents block every action.",
             env!("CARGO_PKG_VERSION")
@@ -493,7 +493,7 @@ pub fn print_status() {
     let (Some(homes), Ok(project)) = (Homes::from_env(), std::env::current_dir()) else {
         return;
     };
-    println!("\nagent hooks in {}:", project.display());
+    outln!("\nagent hooks in {}:", project.display());
     for agent in Agent::ALL {
         let hooks: Vec<(PathBuf, String)> = homes
             .all_paths(agent, &project)
@@ -504,7 +504,7 @@ pub fn print_status() {
             })
             .collect();
         if hooks.is_empty() {
-            println!(
+            outln!(
                 "  {:<12} no hook (add one with `cygularity setup {}`)",
                 agent.name(),
                 agent.slug()
@@ -518,13 +518,13 @@ pub fn print_status() {
             } else {
                 "mode as above"
             };
-            println!("  {:<12} {} ({mode})", agent.name(), p.display());
+            outln!("  {:<12} {} ({mode})", agent.name(), p.display());
         }
         if agent == Agent::Codex && !hooks.is_empty() {
-            println!("  {:<12} runs only if trusted: check /hooks in Codex", "");
+            outln!("  {:<12} runs only if trusted: check /hooks in Codex", "");
         }
         if hooks.len() > 1 {
-            println!(
+            outln!(
                 "  {:<12} warning: more than one hook, so actions are recorded more than once",
                 ""
             );
