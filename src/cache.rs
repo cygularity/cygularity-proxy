@@ -5,7 +5,10 @@
 //! <base>/ws-<sha256(key)[..16]>/
 //!     policy.json                  last verified SignedBundle (re-verified on load)
 //!     spool.jsonl                  sanitized events awaiting upload
+//!     spool.lock                   held while the spool is written or claimed
 //!     last_sync                    marker; mtime throttles background syncs
+//!     upload_pending               marker; an upload is about to start
+//!     upload_failed                marker; mtime delays the next prompt upload
 //! ```
 //! `<base>` = `$CYGULARITY_CACHE_DIR`, else `$XDG_CACHE_HOME/cygularity`,
 //! else `<home>/.cache/cygularity`, where `<home>` is `$HOME`, or on Windows
@@ -21,6 +24,7 @@ use std::time::{Duration, SystemTime};
 use sha2::{Digest, Sha256};
 
 use crate::bundle::SignedBundle;
+use crate::sink::open_lock_private;
 
 pub fn base_dir() -> Option<PathBuf> {
     base_dir_from(|name| std::env::var_os(name), cfg!(windows))
@@ -45,7 +49,7 @@ fn base_dir_from(env: impl Fn(&str) -> Option<OsString>, windows: bool) -> Optio
     home.map(|h| h.join(".cache").join("cygularity"))
 }
 
-fn create_private_dir(p: &Path) -> io::Result<()> {
+pub(crate) fn create_private_dir(p: &Path) -> io::Result<()> {
     let mut b = fs::DirBuilder::new();
     b.recursive(true);
     #[cfg(unix)]
@@ -77,6 +81,14 @@ pub fn write_private(path: &Path, bytes: &[u8]) -> io::Result<()> {
         f.sync_all()?;
     }
     fs::rename(&tmp, path)
+}
+
+fn younger_than(p: &Path, limit: Duration) -> bool {
+    fs::metadata(p)
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|t| SystemTime::now().duration_since(t).ok())
+        .is_some_and(|age| age < limit)
 }
 
 #[derive(Debug, Clone)]
@@ -127,15 +139,54 @@ impl Cache {
     /// True (and the marker is touched) if no sync was attempted within `every`.
     pub fn claim_sync_slot(&self, every: Duration) -> bool {
         let p = self.marker_path();
-        let fresh = fs::metadata(&p)
-            .and_then(|m| m.modified())
-            .ok()
-            .and_then(|t| SystemTime::now().duration_since(t).ok())
-            .is_some_and(|age| age < every);
-        if fresh {
+        if younger_than(&p, every) {
             return false;
         }
         write_private(&p, b"").is_ok()
+    }
+
+    /// True if the caller should start an upload now. False while one that has
+    /// not read the spool yet is on its way (it will take the caller's event
+    /// too, if that was spooled first), and for a while after a failed upload.
+    /// The uploader must call [`release_upload`](Self::release_upload) before
+    /// it reads the spool.
+    pub fn claim_upload(&self) -> bool {
+        let p = self.dir.join("upload_pending");
+        let create = || {
+            let mut o = fs::OpenOptions::new();
+            o.write(true).create_new(true).open(&p).is_ok()
+        };
+        // An old marker belongs to an uploader that never ran.
+        create()
+            || (!younger_than(&p, Duration::from_secs(10))
+                && fs::remove_file(&p).is_ok()
+                && create())
+    }
+
+    pub fn release_upload(&self) {
+        let _ = fs::remove_file(self.dir.join("upload_pending"));
+    }
+
+    /// The last upload failed less than `within` ago.
+    pub fn upload_failed(&self, within: Duration) -> bool {
+        younger_than(&self.dir.join("upload_failed"), within)
+    }
+
+    pub fn set_upload_failed(&self, failed: bool) {
+        let p = self.dir.join("upload_failed");
+        if failed {
+            let _ = write_private(&p, b"");
+        } else {
+            let _ = fs::remove_file(p);
+        }
+    }
+
+    /// Run `f` while no other process writes or claims the spool. Without
+    /// this, an event could be written to a batch that was already read.
+    pub fn with_spool_lock<T>(&self, f: impl FnOnce() -> T) -> T {
+        let lock = open_lock_private(&self.dir.join("spool.lock")).ok();
+        let _held = lock.as_ref().map(|l| l.lock());
+        f() // closing the file releases the lock
     }
 
     pub fn spool_len(&self) -> u64 {
@@ -179,7 +230,7 @@ impl Cache {
             }
         }
         let to = self.dir.join(format!("spool.{}.sending", unique()));
-        if fs::rename(self.spool_path(), &to).is_ok() {
+        if self.with_spool_lock(|| fs::rename(self.spool_path(), &to).is_ok()) {
             claimed.push(to);
         }
         claimed
@@ -296,6 +347,33 @@ mod tests {
         assert!(c.claim_sync_slot(Duration::from_secs(30)));
         assert!(!c.claim_sync_slot(Duration::from_secs(30)));
         assert!(c.claim_sync_slot(Duration::ZERO));
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn one_upload_at_a_time() {
+        let base = tmp("upload");
+        let c = Cache::in_base(&base, "k").unwrap();
+        assert!(c.claim_upload());
+        assert!(!c.claim_upload(), "one is already on its way");
+        c.release_upload();
+        assert!(c.claim_upload(), "later events need another one");
+
+        // Left behind by an uploader that never ran.
+        let old = SystemTime::now() - Duration::from_secs(60);
+        let f = fs::File::options()
+            .write(true)
+            .open(c.dir().join("upload_pending"))
+            .unwrap();
+        f.set_modified(old).unwrap();
+        assert!(c.claim_upload());
+
+        let within = Duration::from_secs(30);
+        assert!(!c.upload_failed(within));
+        c.set_upload_failed(true);
+        assert!(c.upload_failed(within));
+        c.set_upload_failed(false);
+        assert!(!c.upload_failed(within));
         let _ = fs::remove_dir_all(&base);
     }
 

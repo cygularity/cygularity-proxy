@@ -309,7 +309,7 @@ async fn telemetry_batches_sanitized_events_only() {
 async fn spool_survives_outage_and_flushes_later() {
     let base = tmpdir("spool");
     let cache = Cache::in_base(&base, KEY).unwrap();
-    let fw = Firewall::new(None, "t").with_sink(Box::new(telemetry::spool_sink(&cache).unwrap()));
+    let fw = Firewall::new(None, "t").with_sink(Box::new(telemetry::spool_sink(&cache)));
     for _ in 0..30 {
         shell_ev(&fw, "git status");
     }
@@ -441,7 +441,7 @@ async fn refused_events_are_dropped_without_blocking_the_spool() {
     }
     let base = tmpdir("refused");
     let cache = Cache::in_base(&base, KEY).unwrap();
-    let fw = Firewall::new(None, "t").with_sink(Box::new(telemetry::spool_sink(&cache).unwrap()));
+    let fw = Firewall::new(None, "t").with_sink(Box::new(telemetry::spool_sink(&cache)));
     for i in 0..5 {
         shell_ev(&fw, if i == 2 { "rm -rf /" } else { "git status" });
     }
@@ -453,5 +453,132 @@ async fn refused_events_are_dropped_without_blocking_the_spool() {
     let client = CloudClient::new(&server.uri(), KEY, "p").unwrap();
     assert_eq!(telemetry::flush_spool(&client, &cache).await, 4);
     assert_eq!(cache.spool_len(), 0, "refused event must not be re-spooled");
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+/// A block reaches the cloud by itself, even right after another sync; a burst
+/// shares uploads; allowed actions wait for the next regular sync.
+#[tokio::test]
+async fn blocked_actions_are_uploaded_right_away() {
+    let server = MockServer::start().await;
+    mock_policy(&server, 304, None).await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(202))
+        .mount(&server)
+        .await;
+    let base = tmpdir("prompt");
+    let rules = base.join("rules.json");
+    let rule = json!([{
+        "id": "test.blocked",
+        "description": "Test rule",
+        "effect": "block",
+        "match": { "type": "regex", "pattern": "blocked_in_test" }
+    }]);
+    std::fs::write(&rules, rule.to_string()).unwrap();
+    let cache = Cache::in_base(&base, KEY).unwrap();
+    assert!(cache.claim_sync_slot(sync::SYNC_INTERVAL), "just synced");
+
+    let hook = |command: &str| {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_cygularity"))
+            .args(["--mode", "enforce", "hook", "--agent", "claude-code"])
+            .env("CYGULARITY_API_KEY", KEY)
+            .env("CYGULARITY_API_URL", server.uri())
+            .env("CYGULARITY_CACHE_DIR", &base)
+            .env("CYGULARITY_RULES", &rules)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let payload = json!({
+            "hook_event_name": "PreToolUse",
+            "tool_name": "Bash",
+            "tool_input": { "command": command }
+        });
+        serde_json::to_writer(child.stdin.take().unwrap(), &payload).unwrap();
+        child.wait_with_output().unwrap()
+    };
+    let batches = || async {
+        let reqs = server.received_requests().await.unwrap();
+        reqs.iter()
+            .filter(|r| r.url.path() == "/v1/telemetry/events")
+            .map(|r| {
+                let v: Value = serde_json::from_slice(&r.body).unwrap();
+                v["events"].as_array().unwrap().len()
+            })
+            .collect::<Vec<_>>()
+    };
+
+    hook("ls");
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    assert!(batches().await.is_empty(), "allowed: not urgent");
+
+    for _ in 0..10 {
+        let out = String::from_utf8(hook("echo blocked_in_test").stdout).unwrap();
+        assert!(out.contains("deny"), "{out}");
+    }
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    let mut got = Vec::new();
+    while got.iter().sum::<usize>() < 11 && std::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        got = batches().await;
+    }
+    tokio::time::sleep(Duration::from_secs(1)).await; // would show duplicates
+    let got = batches().await;
+    assert_eq!(got.iter().sum::<usize>(), 11, "each event once: {got:?}");
+    assert!(got.len() < 10, "a burst shares uploads: {got:?}");
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+/// Events are written while others are uploaded: none lost, none doubled.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn no_event_is_lost_while_uploading() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(202))
+        .mount(&server)
+        .await;
+    let base = tmpdir("race");
+    let cache = Cache::in_base(&base, KEY).unwrap();
+    let client = CloudClient::new(&server.uri(), KEY, "p").unwrap();
+    let writers: Vec<_> = (0..4)
+        .map(|_| {
+            let cache = cache.clone();
+            std::thread::spawn(move || {
+                let fw =
+                    Firewall::new(None, "t").with_sink(Box::new(telemetry::spool_sink(&cache)));
+                for _ in 0..200 {
+                    shell_ev(&fw, "git status");
+                }
+            })
+        })
+        .collect();
+    let mut sent = 0;
+    while writers.iter().any(|w| !w.is_finished()) {
+        sent += telemetry::flush_spool(&client, &cache).await;
+    }
+    writers.into_iter().for_each(|w| w.join().unwrap());
+    sent += telemetry::flush_spool(&client, &cache).await;
+    assert_eq!(sent, 800);
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[tokio::test]
+async fn failed_uploads_are_kept_and_not_retried_at_once() {
+    let base = tmpdir("backoff");
+    let cache = Cache::in_base(&base, KEY).unwrap();
+    let fw = Firewall::new(None, "t").with_sink(Box::new(telemetry::spool_sink(&cache)));
+    shell_ev(&fw, "git status");
+    let dead = CloudClient::new("http://127.0.0.1:9", KEY, "p").unwrap();
+    assert_eq!(telemetry::flush_spool(&dead, &cache).await, 0);
+    assert!(cache.spool_len() > 0 && cache.upload_failed(sync::SYNC_INTERVAL));
+
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(202))
+        .mount(&server)
+        .await;
+    let client = CloudClient::new(&server.uri(), KEY, "p").unwrap();
+    assert_eq!(telemetry::flush_spool(&client, &cache).await, 1);
+    assert!(!cache.upload_failed(sync::SYNC_INTERVAL));
     let _ = std::fs::remove_dir_all(&base);
 }

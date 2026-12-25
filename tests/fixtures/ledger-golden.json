@@ -84,5 +84,24 @@
     },
     "canonical": "{\"action\":\"postgres_query\",\"actor\":\"dev\",\"matched_rule\":\"sql.drop\",\"mode\":\"monitor\",\"prev_hash\":\"ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff\",\"protocol\":\"mcp\",\"proxy_id\":\"p_123\",\"received_ms\":1766275201234,\"seq\":7,\"summary\":\"postgres_query: DROP TABLE users\",\"target_hash\":\"cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd\",\"ts_ms\":1766275200000,\"verdict\":\"flag\",\"workspace_id\":\"f30fad12-5277-4b34-88be-e6bfbd5fce62\"}",
     "entry_hash": "6e72b07842d8cf61fb5ed4084214f17374ff5dd3146cb77aace0945a4d10a431"
+  },
+  {
+    "name": "entry with an agent",
+    "entry": {
+      "seq": 8,
+      "prev_hash": "6e72b07842d8cf61fb5ed4084214f17374ff5dd3146cb77aace0945a4d10a431",
+      "ts_ms": 1766275200000,
+      "actor": "dev",
+      "protocol": "hook",
+      "action": "Bash",
+      "summary": "git push",
+      "target_hash": "efefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefef",
+      "verdict": "block",
+      "matched_rule": "shell.git_force_push",
+      "mode": "enforce",
+      "agent": "claude-code"
+    },
+    "canonical": "{\"action\":\"Bash\",\"actor\":\"dev\",\"agent\":\"claude-code\",\"matched_rule\":\"shell.git_force_push\",\"mode\":\"enforce\",\"prev_hash\":\"6e72b07842d8cf61fb5ed4084214f17374ff5dd3146cb77aace0945a4d10a431\",\"protocol\":\"hook\",\"seq\":8,\"summary\":\"git push\",\"target_hash\":\"efefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefef\",\"ts_ms\":1766275200000,\"verdict\":\"block\"}",
+    "entry_hash": "170e14c23a7dae0046a88490569091f236659e58faf030065efa316fcabf9ce5"
   }
 ]

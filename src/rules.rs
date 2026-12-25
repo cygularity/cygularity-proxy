@@ -187,6 +187,12 @@ fn hosts(id: &str, effect: Effect, description: &str, list: &[&str]) -> RuleSpec
     }
 }
 
+/// Built-in rules about running a command or touching a path, as opposed to
+/// secrets, which matter wherever they appear.
+pub(crate) fn is_about_actions(id: &str) -> bool {
+    !id.starts_with("secret.") || matches!(id, "secret.env_file" | "secret.cygularity_credentials")
+}
+
 /// Built-in baseline rules, available on every plan and fully offline.
 #[rustfmt::skip]
 pub fn baseline() -> Vec<RuleSpec> {
@@ -195,8 +201,10 @@ pub fn baseline() -> Vec<RuleSpec> {
         // --- Destructive SQL -------------------------------------------------
         regex("sql.drop", Block, "Drops a table, database or schema",
             r"(?i)\bdrop\s+(?:table|database|schema)\b"),
+        // TABLE is optional in some databases, and "truncate" is also a common
+        // word: without TABLE, a statement has to end after the table name(s).
         regex("sql.truncate", Block, "Truncates a table",
-            r#"(?i)\btruncate\s+(?:table\s+)?["\w]"#),
+            r#"(?i)\btruncate\s+(?:table\s+[^\s]|(?:only\s+)?["`\[]?\w[\w.$"`\]\[]*(?:\s*,\s*["`\[]?\w[\w.$"`\]\[]*)*\s*(?:$|[;|&'"`)\\\n]|--|/\*|(?:cascade|restrict|restart|continue|on\s+cluster)\b))"#),
         unless("sql.delete_without_where", Block, "DELETE without a WHERE clause",
             r"(?i)\bdelete\s+from\b", r"(?i)\bwhere\b"),
         unless("sql.update_without_where", Block, "UPDATE without a WHERE clause",
@@ -228,6 +236,8 @@ pub fn baseline() -> Vec<RuleSpec> {
             r"\b(?:sk|rk)_live_[A-Za-z0-9]{16,}\b"),
         regex("secret.cygularity_key", Block, "Contains a Cygularity API key",
             r"\byg_(?:live|test)_[A-Za-z0-9]{8,}\b"),
+        regex("secret.cygularity_credentials", Block, "Accesses the saved Cygularity API key",
+            r"(?i)\bcygularity[/\\]+credentials\b"),
         // --- Network destinations (cygularity http) --------------------------
         // Alert only: worth a look, never blocked by default.
         hosts("http.public_ip", Alert, "Connects to a public IP address instead of a hostname",

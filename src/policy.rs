@@ -198,20 +198,42 @@ impl Rule {
         })
     }
 
-    /// Regex rules see the target and the local-only context (e.g. HTTP
-    /// headers); statement rules see the target; host rules apply only to
-    /// events that have a host (HTTP).
-    fn matches(&self, ev: &ActionEvent) -> bool {
-        match &self.matcher {
+    /// The rule's effect on this action, if it matches. Regex rules see the
+    /// target and the local-only context (e.g. HTTP headers); statement rules
+    /// see the target; host rules apply only to events that have a host (HTTP).
+    ///
+    /// For text saved to a file, built-in command and path rules see only the
+    /// rest of the action, and at most flag what a script contains.
+    fn effect_on(&self, ev: &ActionEvent) -> Option<Effect> {
+        if let Some(edit) = &ev.edit
+            && self.source == RuleSource::Builtin
+            && rules::is_about_actions(&self.id)
+        {
+            return if self.matches_text(&edit.rest) {
+                Some(self.effect)
+            } else {
+                self.matches_text(&edit.script).then_some(Effect::Alert)
+            };
+        }
+        let host = ev.host.as_deref();
+        let hit = match &self.matcher {
+            Matcher::Host(set) => host.is_some_and(|h| set.contains(h)),
+            Matcher::HostNotIn(set) => host.is_some_and(|h| !set.contains(h)),
             Matcher::Regex(r) => {
                 r.is_match(&ev.target) || (!ev.context.is_empty() && r.is_match(&ev.context))
             }
-            Matcher::StatementUnless { pat, unless } => ev
-                .target
+            Matcher::StatementUnless { .. } => self.matches_text(&ev.target),
+        };
+        hit.then_some(self.effect)
+    }
+
+    fn matches_text(&self, text: &str) -> bool {
+        match &self.matcher {
+            Matcher::Regex(r) => r.is_match(text),
+            Matcher::StatementUnless { pat, unless } => text
                 .split(';')
                 .any(|stmt| pat.is_match(stmt) && !unless.is_match(stmt)),
-            Matcher::Host(set) => ev.host.as_deref().is_some_and(|h| set.contains(h)),
-            Matcher::HostNotIn(set) => ev.host.as_deref().is_some_and(|h| !set.contains(h)),
+            Matcher::Host(_) | Matcher::HostNotIn(_) => false,
         }
     }
 }
@@ -349,9 +371,11 @@ impl PolicyEngine {
             if best.is_some_and(|(e, _, _)| e >= rule.effect) {
                 continue;
             }
-            if rule.matches(ev) {
-                best = Some((rule.effect, &rule.id, &rule.description));
-                if rule.effect == Effect::Block {
+            if let Some(effect) = rule.effect_on(ev)
+                && best.is_none_or(|(e, _, _)| effect > e)
+            {
+                best = Some((effect, &rule.id, &rule.description));
+                if effect == Effect::Block {
                     break;
                 }
             }
@@ -397,6 +421,8 @@ mod tests {
             summary: String::new(),
             host: None,
             context: String::new(),
+            agent: None,
+            edit: None,
         }
     }
 
@@ -409,6 +435,8 @@ mod tests {
             summary: String::new(),
             host: Some(host.into()),
             context: context.into(),
+            agent: None,
+            edit: None,
         }
     }
 

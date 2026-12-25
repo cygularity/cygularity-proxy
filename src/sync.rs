@@ -15,10 +15,12 @@ use crate::Firewall;
 use crate::bundle::TrustedKeys;
 use crate::cache::Cache;
 use crate::cloud::{CloudClient, PolicyResponse};
-use crate::event::SanitizedEvent;
+use crate::event::{SanitizedEvent, Verdict};
+use crate::sink::EventSink;
 use crate::telemetry;
 
 pub const SYNC_INTERVAL: Duration = Duration::from_secs(30);
+const UPLOAD_DELAY: Duration = Duration::from_millis(500);
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum SyncOutcome {
@@ -184,26 +186,60 @@ fn detach_on_windows(cmd: &mut std::process::Command) {
     cmd.creation_flags(CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP);
 }
 
-/// For short-lived commands (`exec`, `hook`): if no sync ran in the last 30s,
-/// spawn a detached `cygularity sync --quiet` so policy refresh and telemetry
-/// upload never add latency. The API key travels via environment, not argv
-/// (argv is visible to other local users via `ps`).
-pub fn spawn_background_sync(cache: &Cache, api_key: &str, api_url: &str) {
-    if !cache.claim_sync_slot(SYNC_INTERVAL) {
-        return;
+/// For short-lived commands (`exec`, `hook`): after an event is spooled, start a
+/// detached `cygularity sync` so policy refresh and upload never add latency.
+/// Flagged and blocked actions go right away; allowed ones at most every
+/// [`SYNC_INTERVAL`]. Add it after the spool sink.
+pub struct BackgroundSync {
+    pub cache: Cache,
+    pub api_key: String,
+    pub api_url: String,
+}
+
+impl EventSink for BackgroundSync {
+    fn emit(&self, ev: &SanitizedEvent) {
+        // While uploads fail (offline, say), prompt ones are pointless.
+        if ev.verdict != Verdict::Allow && !self.cache.upload_failed(SYNC_INTERVAL) {
+            if self.cache.claim_upload() {
+                self.spawn(&["sync", "--quiet", "--soon"]);
+            }
+        } else if self.cache.claim_sync_slot(SYNC_INTERVAL) {
+            self.spawn(&["sync", "--quiet"]);
+        }
     }
-    let Ok(exe) = std::env::current_exe() else {
-        return;
-    };
-    let mut cmd = std::process::Command::new(exe);
-    #[cfg(windows)]
-    detach_on_windows(&mut cmd);
-    let _ = cmd
-        .args(["sync", "--quiet"])
-        .env("CYGULARITY_API_KEY", api_key)
-        .env("CYGULARITY_API_URL", api_url)
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .spawn();
+}
+
+impl BackgroundSync {
+    /// The API key travels via environment, not argv (argv is visible to other
+    /// local users via `ps`).
+    fn spawn(&self, args: &[&str]) {
+        let Ok(exe) = std::env::current_exe() else {
+            return;
+        };
+        let mut cmd = std::process::Command::new(exe);
+        #[cfg(windows)]
+        detach_on_windows(&mut cmd);
+        // An agent may end the hook's process group once the hook has answered.
+        #[cfg(unix)]
+        std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
+        let _ = cmd
+            .args(args)
+            .env("CYGULARITY_API_KEY", &self.api_key)
+            .env("CYGULARITY_API_URL", &self.api_url)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn();
+    }
+}
+
+/// `sync --soon`: upload what is spooled, after a short wait that lets a burst
+/// of blocks share one upload. Also refreshes the policy if that is due.
+pub async fn upload_soon(fw: &Firewall, client: &CloudClient, cache: &Cache, keys: &TrustedKeys) {
+    tokio::time::sleep(UPLOAD_DELAY).await;
+    cache.release_upload(); // before reading: later events start a new upload
+    telemetry::flush_spool(client, cache).await;
+    if cache.claim_sync_slot(SYNC_INTERVAL) {
+        let _ = sync_once(fw, client, cache, keys).await;
+    }
 }

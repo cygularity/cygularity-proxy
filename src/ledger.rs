@@ -30,7 +30,7 @@ use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 
 use crate::event::SanitizedEvent;
-use crate::sink::{EventSink, open_append_private};
+use crate::sink::{EventSink, open_append_private, open_lock_private};
 
 /// `prev_hash` of the first entry (`seq = 1`).
 pub const GENESIS: &str = "0000000000000000000000000000000000000000000000000000000000000000";
@@ -188,7 +188,7 @@ impl ChainedJsonlSink {
         let mut lock_name = path.as_os_str().to_os_string();
         lock_name.push(".lock");
         let lock_path = PathBuf::from(lock_name);
-        open_append_private(&lock_path)?;
+        open_lock_private(&lock_path)?;
         open_append_private(path)?;
         Ok(Self {
             path: path.to_path_buf(),
@@ -202,7 +202,7 @@ impl ChainedJsonlSink {
 
     /// Append one entry under the lock. Returns its `(seq, entry_hash)`.
     pub fn append(&self, ev: &SanitizedEvent) -> io::Result<(u64, String)> {
-        let lock = open_append_private(&self.lock_path)?;
+        let lock = open_lock_private(&self.lock_path)?;
         lock.lock()?;
         let result = self.append_locked(ev);
         let _ = lock.unlock();
@@ -471,6 +471,7 @@ mod tests {
             verdict: Verdict::Flag,
             matched_rule: None,
             mode: Mode::Monitor,
+            agent: None,
         }
     }
 

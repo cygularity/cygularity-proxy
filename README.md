@@ -20,6 +20,45 @@ Prebuilt archives and `SHA256SUMS` for every platform are attached to each [GitH
 COPY --from=cygularity/proxy:0.1 /usr/local/bin/cygularity /usr/local/bin/cygularity
 ```
 
+## Set up your agent
+
+```bash
+cygularity setup
+```
+
+It asks which agents to check, where, and whether to block or only record. Then it shows the change and edits the agent's settings file, creating it if needed. Your other settings and hooks stay as they are, and the old file is kept as a backup. Installing the package never touches these files; only this command does.
+
+| Agent | Shell, files and other built-in tools | MCP tools | Status |
+|---|---|---|---|
+| Claude Code | Yes | Yes | Supported |
+| Codex | Yes, except hosted tools such as web search | Yes | Beta |
+| Cursor | Yes | Yes | Beta |
+| Any other agent | Only what runs through `cygularity exec` or `http` | Local servers, through `cygularity mcp` | Wrappers |
+
+**Beta** means built to the agent's documented hook format, but not yet confirmed inside the agent itself.
+
+**Then:**
+
+1. **Start a new agent session.** Running ones keep the old settings. In Codex, also run `/hooks` and trust the new hook; Codex skips it until you do.
+2. **Test it.** Ask the agent to run `echo "DROP TABLE users;"`. It is harmless, and matches the `sql.drop` rule: blocked in enforce mode, recorded as `flag` in monitor mode.
+3. **Not working?** `cygularity status` shows which agents have the hook in the current folder, and the mode.
+
+**Where the hook goes:**
+
+| `--scope` | Applies to | Claude Code | Codex | Cursor |
+|---|---|---|---|---|
+| `user` (default) | All your projects | `~/.claude/settings.json` | `~/.codex/hooks.json` | `~/.cursor/hooks.json` |
+| `project` | This folder | `.claude/settings.local.json` | `.codex/hooks.json` | `.cursor/hooks.json` |
+| `team` | This folder, committed for everyone | `.claude/settings.json` | `.codex/hooks.json` | `.cursor/hooks.json` |
+
+With `team`, everyone needs a version that has `cygularity setup`. An older one rejects the hook's options in a way that makes agents block every action.
+
+**API key.** Setup can save your workspace key, because apps opened from the Dock or Start menu often don't see shell variables. It goes in `~/.config/cygularity/credentials`, readable only by your account, or on Windows in `%LOCALAPPDATA%\Cygularity\credentials`, encrypted for your account. Programs running as you, agents included, could still read it; a built-in rule blocks the obvious ways. `--key` and `CYGULARITY_API_KEY` win over the saved key, and setting the variable to an empty value keeps you offline. Delete it with `cygularity setup --forget-key`.
+
+**Scripts:** `cygularity setup claude-code --scope user --yes`. Add `--enforce` to block, `--dry-run` to look first, and `--remove` to undo.
+
+Hooks are a guardrail, not a sandbox: an agent's hook system does not see everything, and anyone who can edit the settings file can remove the hook.
+
 ## Modes
 
 | Mode | Behaviour |
@@ -38,8 +77,8 @@ cygularity mcp -- npx -y @modelcontextprotocol/server-postgres postgres://localh
 # Check, then run, a shell command (blocked commands exit with 126)
 cygularity exec -- git push --force
 
-# Claude Code PreToolUse hook (reads hook JSON on stdin, prints a deny decision when blocked)
-cygularity --mode enforce hook
+# Check what Claude Code, Codex or Cursor do (see "Set up your agent")
+cygularity setup
 
 # Run any program behind a local HTTP proxy (see "HTTP traffic" below)
 cygularity http -- python agent.py
@@ -56,18 +95,6 @@ cygularity status
 
 `cygularity --help` lists every command with examples; `cygularity <command> --help` explains one.
 
-Example Claude Code hook config (`.claude/settings.json`):
-
-```json
-{
-  "hooks": {
-    "PreToolUse": [
-      { "matcher": "*", "hooks": [{ "type": "command", "command": "cygularity --mode enforce hook" }] }
-    ]
-  }
-}
-```
-
 ### Options
 
 | Flag | Env | Description |
@@ -80,6 +107,7 @@ Example Claude Code hook config (`.claude/settings.json`):
 | `--audit-log` | `CYGULARITY_AUDIT_LOG` | Append sanitized events to a hash-chained JSONL audit log (see below) |
 | `--workspace-salt` | `CYGULARITY_WORKSPACE_SALT` | Override the salt for target hashes (normally comes from the workspace policy) |
 | | `CYGULARITY_POLICY_PUBKEY` | Extra trusted policy-signing keys, `key_id:base64[,...]` (dev / self-hosted) |
+| | `CYGULARITY_CONFIG_DIR` | Saved key, default audit log and backups (default `~/.config/cygularity`; on Windows `%LOCALAPPDATA%\Cygularity`) |
 | | `CYGULARITY_CACHE_DIR` | Cache location (default `~/.cache/cygularity`; on Windows `%USERPROFILE%\.cache\cygularity`) |
 
 The mode is chosen in this order: `--mode` / `CYGULARITY_MODE` if set, then the workspace mode from the dashboard (only if the plan includes blocking), then `monitor`.
@@ -153,7 +181,7 @@ With an API key the proxy makes two kinds of outbound HTTPS call. The cloud neve
 
 - **Policy sync** (`GET /v1/policies/sync`, every 30s): the response is a bundle signed with Ed25519. The proxy applies it only if the signature verifies against a trusted key and the version is not older than the one it already has. Verified bundles are cached, so the proxy keeps enforcing them offline. If anything fails (network, auth, signature, parsing), the current rules stay in place.
 - **Telemetry** (`POST /v1/telemetry/events`): only sanitized events are sent, every 3s or 20 events. While the control plane is unreachable, events are kept in a size-capped local spool and uploaded later.
-- `mcp` and `http` do both in the background. `exec` and `hook` never touch the network on the hot path. They use the cached policy and spool events, and at most every 30s they start a detached `cygularity sync`.
+- `mcp` and `http` do both in the background. `exec` and `hook` never touch the network on the hot path. They use the cached policy, spool events and upload them from a detached `cygularity sync`: flagged and blocked actions within a second or so, allowed ones with the next action once 30s have passed since the last sync.
 - The API key is sent only over HTTPS (plain HTTP is allowed for `localhost` only), and redirects are never followed.
 
 ## Extension points
@@ -172,8 +200,10 @@ With an API key the proxy makes two kinds of outbound HTTPS call. The cloud neve
 | `sql.grant_all` | alert |
 | `shell.rm_rf_root`, `shell.pipe_to_shell`, `shell.git_force_push`, `shell.disk_destroy` | block |
 | `shell.chmod_world_writable` | alert |
-| `secret.env_file`, `secret.private_key`, `secret.aws_access_key`, `secret.github_token`, `secret.stripe_live_key`, `secret.cygularity_key` | block |
+| `secret.env_file`, `secret.private_key`, `secret.aws_access_key`, `secret.github_token`, `secret.stripe_live_key`, `secret.cygularity_key`, `secret.cygularity_credentials` | block |
 | `http.public_ip` (a public IP address instead of a hostname), `http.paste_or_tunnel` (paste, file-drop, request-bin and tunnel services) | alert |
+
+**Text saved to a file is not a command.** When an agent edits a file, the built-in rules check the file's path and look for real keys and tokens in the text, but a mention of `DROP TABLE` in your docs or tests is fine. In scripts (`.sh`, `.sql`, `Makefile`, git hooks and similar) dangerous commands are flagged, not blocked: when the script runs later, the proxy sees only its name. `cat > file <<'EOF'` in a shell counts as a file edit only if nothing in the same command could run the text. Workspace and local rules always check everything.
 
 ## Your own rules
 

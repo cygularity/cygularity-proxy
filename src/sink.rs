@@ -81,8 +81,17 @@ impl EventSink for JsonlFileSink {
 
 /// Open a file for appending, creating it owner-only (0600) on unix.
 pub fn open_append_private(path: &Path) -> std::io::Result<File> {
-    let mut opts = OpenOptions::new();
-    opts.create(true).append(true);
+    open_private(path, OpenOptions::new().append(true))
+}
+
+/// Open a file only used for `File::lock`. Not in append mode: Windows refuses
+/// to lock a file opened just for appending ("Access is denied").
+pub fn open_lock_private(path: &Path) -> std::io::Result<File> {
+    open_private(path, OpenOptions::new().read(true).write(true))
+}
+
+fn open_private(path: &Path, opts: &mut OpenOptions) -> std::io::Result<File> {
+    opts.create(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
