@@ -113,8 +113,10 @@ fn installed_hooks_block_and_log_for_every_agent() {
     ]);
     assert_eq!(code, 0, "{out}");
     assert!(
-        out.contains("/hooks"),
-        "Codex trust step is explained: {out}"
+        out.contains("CODEX IS NOT PROTECTED YET")
+            && out.contains("/hooks")
+            && out.contains("reload its window"),
+        "Codex trust and reload steps are explained: {out}"
     );
 
     let nested = |p| read(&e.home(p))["hooks"]["PreToolUse"][0]["hooks"][0]["command"].clone();
