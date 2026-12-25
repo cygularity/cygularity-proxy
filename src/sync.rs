@@ -21,6 +21,8 @@ use crate::telemetry;
 
 pub const SYNC_INTERVAL: Duration = Duration::from_secs(30);
 const UPLOAD_DELAY: Duration = Duration::from_millis(500);
+/// The longest an action waits for a policy check before the cached rules decide.
+pub const REFRESH_TIMEOUT: Duration = Duration::from_millis(500);
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum SyncOutcome {
@@ -49,6 +51,28 @@ pub fn load_cached(fw: &Firewall, cache: &Cache, keys: &TrustedKeys) -> Option<u
     }
 }
 
+/// Load the cached rules, first asking the control plane for newer ones if the
+/// last check is older than [`SYNC_INTERVAL`]. Without this, the first action
+/// after an idle time would follow rules from before it. Waits at most
+/// [`REFRESH_TIMEOUT`]; if that fails, the cached rules decide.
+pub async fn load_fresh(fw: &Firewall, client: &CloudClient, cache: &Cache, keys: &TrustedKeys) {
+    let fresh = cache.policy_checked(SYNC_INTERVAL);
+    load_cached(fw, cache, keys);
+    if fresh {
+        return;
+    }
+    match tokio::time::timeout(REFRESH_TIMEOUT, sync_once(fw, client, cache, keys)).await {
+        Ok(Ok(SyncOutcome::Updated { rule_errors, .. })) => {
+            for e in rule_errors {
+                eprintln!("[cygularity] warning: skipped invalid rule ({e})");
+            }
+        }
+        Ok(Ok(SyncOutcome::Unchanged)) => {}
+        // Offline, say: do not make every action wait.
+        Ok(Err(_)) | Err(_) => cache.set_policy_checked(),
+    }
+}
+
 pub async fn sync_once(
     fw: &Firewall,
     client: &CloudClient,
@@ -57,7 +81,10 @@ pub async fn sync_once(
 ) -> Result<SyncOutcome> {
     let current = fw.applied_version();
     let signed = match client.fetch_policy(current).await? {
-        PolicyResponse::NotModified => return Ok(SyncOutcome::Unchanged),
+        PolicyResponse::NotModified => {
+            cache.set_policy_checked();
+            return Ok(SyncOutcome::Unchanged);
+        }
         PolicyResponse::Bundle(b) => b,
     };
     if keys.is_empty() {
@@ -72,12 +99,14 @@ pub async fn sync_once(
             );
         }
         if bundle.version == cur {
+            cache.set_policy_checked();
             return Ok(SyncOutcome::Unchanged);
         }
     }
     let version = bundle.version;
-    if let Err(e) = cache.store_bundle(&signed) {
-        eprintln!("[cygularity] warning: could not cache policy: {e}");
+    match cache.store_bundle(&signed) {
+        Ok(()) => cache.set_policy_checked(),
+        Err(e) => eprintln!("[cygularity] warning: could not cache policy: {e}"),
     }
     let rule_errors = fw.apply_bundle(bundle);
     Ok(SyncOutcome::Updated {

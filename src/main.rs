@@ -402,8 +402,9 @@ fn run(cli: Cli) -> Result<i32> {
     }
 }
 
-/// `exec` / `hook`: cached policy + spooled telemetry, refreshed by a detached
-/// background sync. No network on the hot path.
+/// `exec` / `hook`: cached policy + spooled telemetry, uploaded by a detached
+/// background sync. The network is used here only if the policy was not checked
+/// in the last 30s, and then only briefly (see [`sync::load_fresh`]).
 fn short_lived(mut fw: Firewall, ctx: &Ctx) -> Firewall {
     if let Some(cache) = &ctx.cache {
         fw = fw.with_sink(Box::new(telemetry::spool_sink(cache)));
@@ -414,7 +415,19 @@ fn short_lived(mut fw: Firewall, ctx: &Ctx) -> Firewall {
                 api_url: ctx.api_url.clone(),
             }));
         }
-        sync::load_cached(&fw, cache, &ctx.keys);
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build();
+        match (ctx.client(), rt) {
+            (Ok(Some(client)), Ok(rt)) => {
+                rt.block_on(sync::load_fresh(&fw, &client, cache, &ctx.keys));
+                // Dropping it would wait for a DNS lookup that is still running.
+                rt.shutdown_background();
+            }
+            _ => {
+                sync::load_cached(&fw, cache, &ctx.keys);
+            }
+        }
     }
     fw
 }
@@ -440,7 +453,7 @@ where
         (Some(client), Some(cache)) => {
             let (sink, rx) = telemetry::channel(Some(cache));
             fw = fw.with_sink(Box::new(sink));
-            sync::load_cached(&fw, cache, &ctx.keys);
+            sync::load_fresh(&fw, &client, cache, &ctx.keys).await;
             let fw = Arc::new(fw);
             let background = Background::start(
                 Arc::clone(&fw),

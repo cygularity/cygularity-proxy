@@ -582,3 +582,146 @@ async fn failed_uploads_are_kept_and_not_retried_at_once() {
     assert!(!cache.upload_failed(sync::SYNC_INTERVAL));
     let _ = std::fs::remove_dir_all(&base);
 }
+
+/// Runs `cygularity hook` (no `--mode`) and says whether the action was denied.
+fn hook_denies(base: &std::path::Path, url: &str, command: &str) -> bool {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_cygularity"))
+        .args(["hook", "--agent", "codex"])
+        .env("CYGULARITY_API_KEY", KEY)
+        .env("CYGULARITY_API_URL", url)
+        .env("CYGULARITY_CACHE_DIR", base)
+        .env("CYGULARITY_POLICY_PUBKEY", format!("k1:{}", pubkey_b64()))
+        .env_remove("CYGULARITY_MODE")
+        .env_remove("CYGULARITY_RULES")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let payload = json!({
+        "hook_event_name": "PreToolUse",
+        "tool_name": "Bash",
+        "tool_input": { "command": command }
+    });
+    serde_json::to_writer(child.stdin.take().unwrap(), &payload).unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert!(out.status.success(), "{out:?}");
+    String::from_utf8_lossy(&out.stdout).contains("deny")
+}
+
+/// A cache whose policy (version 5, monitor) was last checked `age` ago.
+fn cache_checked(base: &std::path::Path, age: Duration) -> Cache {
+    let cache = Cache::in_base(base, KEY).unwrap();
+    let old = serde_json::from_value(signed(&payload(5, "monitor"))).unwrap();
+    cache.store_bundle(&old).unwrap();
+    cache.set_policy_checked();
+    std::fs::File::options()
+        .write(true)
+        .open(cache.dir().join("policy_checked"))
+        .unwrap()
+        .set_modified(std::time::SystemTime::now() - age)
+        .unwrap();
+    cache
+}
+
+async fn policy_requests(server: &MockServer) -> usize {
+    let reqs = server.received_requests().await.unwrap();
+    reqs.iter()
+        .filter(|r| r.url.path() == "/v1/policies/sync")
+        .count()
+}
+
+const IDLE: Duration = Duration::from_secs(3600);
+
+/// The dashboard switched to enforce while the agent was idle: its very first
+/// action must follow that, also when it starts several at once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn first_action_after_a_break_follows_the_new_policy() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/v1/policies/sync"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(signed(&payload(6, "enforce")))
+                .set_delay(Duration::from_millis(100)),
+        )
+        .mount(&server)
+        .await;
+    let base = tmpdir("first-action");
+    let _cache = cache_checked(&base, IDLE);
+    let hooks: Vec<_> = (0..5)
+        .map(|_| {
+            let (base, url) = (base.clone(), server.uri());
+            std::thread::spawn(move || hook_denies(&base, &url, "psql prod_db"))
+        })
+        .collect();
+    for h in hooks {
+        assert!(h.join().unwrap(), "decided with the old policy");
+    }
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+/// `cygularity http` and `mcp` also start from the cached policy.
+#[tokio::test]
+async fn load_fresh_checks_only_when_due() {
+    let server = MockServer::start().await;
+    mock_policy(&server, 200, Some(signed(&payload(6, "enforce")))).await;
+    let client = CloudClient::new(&server.uri(), KEY, "p").unwrap();
+    let base = tmpdir("due");
+
+    let cache = cache_checked(&base, Duration::ZERO);
+    let fw = Firewall::new(None, "t");
+    sync::load_fresh(&fw, &client, &cache, &keys()).await;
+    assert_eq!(fw.applied_version(), Some(5), "checked just now: cached");
+    assert_eq!(policy_requests(&server).await, 0, "no request");
+
+    let cache = cache_checked(&base, IDLE);
+    let fw = Firewall::new(None, "t");
+    sync::load_fresh(&fw, &client, &cache, &keys()).await;
+    assert_eq!(fw.applied_version(), Some(6));
+    assert_eq!(fw.engine().mode(), Mode::Enforce);
+    assert!(cache.policy_checked(sync::SYNC_INTERVAL));
+
+    let fw = Firewall::new(None, "t");
+    sync::load_fresh(&fw, &client, &cache, &keys()).await;
+    assert_eq!(fw.applied_version(), Some(6), "new policy was cached");
+    assert_eq!(policy_requests(&server).await, 1, "one request per 30s");
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+/// No answer, an error or a forged policy: the cached rules decide after a
+/// short wait, and the next actions do not wait again.
+#[tokio::test]
+async fn failed_check_falls_back_to_cached_rules() {
+    let slow = MockServer::start().await;
+    Mock::given(method("GET"))
+        .respond_with(ResponseTemplate::new(200).set_delay(Duration::from_secs(20)))
+        .mount(&slow)
+        .await;
+    let broken = MockServer::start().await;
+    mock_policy(&broken, 500, None).await;
+    let forged = MockServer::start().await;
+    let mut body = signed(&payload(6, "monitor"));
+    body["payload"] = json!(B64.encode(payload(6, "enforce")));
+    mock_policy(&forged, 200, Some(body)).await;
+
+    for (name, url) in [
+        ("slow", slow.uri()),
+        ("broken", broken.uri()),
+        ("forged", forged.uri()),
+        ("dead", "http://127.0.0.1:9".into()),
+    ] {
+        let base = tmpdir(&format!("fallback-{name}"));
+        let cache = cache_checked(&base, IDLE);
+        let client = CloudClient::new(&url, KEY, "p").unwrap();
+        for wait in [sync::REFRESH_TIMEOUT, Duration::ZERO] {
+            let fw = Firewall::new(None, "t");
+            let start = std::time::Instant::now();
+            sync::load_fresh(&fw, &client, &cache, &keys()).await;
+            let limit = wait + Duration::from_millis(400);
+            assert!(start.elapsed() < limit, "{name}: {:?}", start.elapsed());
+            assert_eq!(fw.applied_version(), Some(5), "{name}");
+            assert_eq!(shell_ev(&fw, "psql prod_db"), Verdict::Flag, "{name}");
+        }
+        let _ = std::fs::remove_dir_all(&base);
+    }
+}
