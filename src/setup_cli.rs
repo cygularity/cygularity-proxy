@@ -474,7 +474,9 @@ fn next_steps(a: &SetupArgs, changes: &[Change], scope: Option<Scope>, enforce: 
         println!(
             "\nCODEX IS NOT PROTECTED YET. It skips this hook until you trust it: open Codex in a\n\
              terminal and, at \"Hooks need review\" (or with /hooks), trust the cygularity hook.\n\
-             Codex asks again whenever the hook changes, and skips it until you answer."
+             Codex asks again whenever the hook changes, and skips it until you answer.\n\
+             If you use Codex in VS Code or another editor, then reload its window and start a\n\
+             new chat: until then it can keep running without the hook."
         );
     }
     if scope == Some(Scope::Team) {
