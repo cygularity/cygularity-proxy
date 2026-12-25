@@ -113,7 +113,7 @@ fn installed_hooks_block_and_log_for_every_agent() {
     ]);
     assert_eq!(code, 0, "{out}");
     assert!(
-        out.contains("/hooks"),
+        out.contains("CODEX IS NOT PROTECTED YET") && out.contains("/hooks"),
         "Codex trust step is explained: {out}"
     );
 

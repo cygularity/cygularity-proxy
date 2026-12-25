@@ -1,6 +1,6 @@
 mod setup_cli;
 
-use std::io::Read;
+use std::io::{IsTerminal, Read};
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -325,6 +325,14 @@ fn run(cli: Cli) -> Result<i32> {
             }
         }
         Cmd::Setup(_) => Ok(2), // handled above
+        Cmd::Hook { .. } if std::io::stdin().is_terminal() => {
+            eprintln!(
+                "cygularity hook is run by your AI agent, which sends it each action to check.\n\
+                 There is nothing to do here. To add it to an agent: cygularity setup\n\
+                 To see where it is installed: cygularity status"
+            );
+            Ok(1)
+        }
         Cmd::Hook { agent, .. } => {
             // stderr of a successful hook is noise for the agent; stay quiet
             // unless the action could not be checked.

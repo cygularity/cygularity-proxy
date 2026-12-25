@@ -31,16 +31,17 @@ It asks which agents to check, where, and whether to block or only record. Then 
 | Agent | Shell, files and other built-in tools | MCP tools | Status |
 |---|---|---|---|
 | Claude Code | Yes | Yes | Supported |
-| Codex | Yes, except hosted tools such as web search | Yes | Beta |
+| Codex | Yes, except hosted tools such as web search | Yes | Beta (blocking confirmed in the terminal version, not yet in the IDE extension) |
 | Cursor | Yes | Yes | Beta |
 | Any other agent | Only what runs through `cygularity exec` or `http` | Local servers, through `cygularity mcp` | Wrappers |
 
-**Beta** means built to the agent's documented hook format, but not yet confirmed inside the agent itself.
+**Beta** means built to the agent's documented hook format, but not yet confirmed everywhere the agent runs.
 
 **Then:**
 
-1. **Start a new agent session.** Running ones keep the old settings. In Codex, also run `/hooks` and trust the new hook; Codex skips it until you do.
-2. **Test it.** Ask the agent to run `echo "DROP TABLE users;"`. It is harmless, and matches the `sql.drop` rule: blocked in enforce mode, recorded as `flag` in monitor mode.
+1. **Start a new agent session.** Running ones keep the old settings.
+   **Codex is not protected until you trust the hook:** open Codex in a terminal and, at "Hooks need review" (or with `/hooks`), trust the `cygularity` hook. Codex asks again whenever the hook changes, for example when you switch between monitor and enforce.
+2. **Test it.** Ask the agent: *Use your shell tool to run: `date; echo "DROP TABLE users;"`*. It is harmless, and matches the `sql.drop` rule: blocked in enforce mode, recorded as `flag` in monitor mode. If you see the text but no date, the agent answered without running anything; ask again.
 3. **Not working?** `cygularity status` shows which agents have the hook in the current folder, and the mode.
 
 **Where the hook goes:**

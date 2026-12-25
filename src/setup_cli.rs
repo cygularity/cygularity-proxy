@@ -451,15 +451,17 @@ fn check_key(k: &str) -> Result<()> {
 fn next_steps(a: &SetupArgs, changes: &[Change], scope: Option<Scope>, enforce: bool) {
     println!("\nNext:");
     println!("  1. Start a new session in your agent; running ones keep the old settings.");
-    if changes.iter().any(|c| c.agent == Agent::Codex) {
-        println!("     Codex: run /hooks and trust the new hook. Codex skips it until you do.");
-    }
-    println!("  2. Test it: ask the agent to run  echo \"DROP TABLE users;\"");
+    println!("  2. Test it. Ask the agent:");
+    println!("       Use your shell tool to run: date; echo \"DROP TABLE users;\"");
     if enforce {
-        println!("     It is harmless and should be blocked by rule sql.drop.");
+        println!(
+            "     It is harmless, and rule sql.drop should block it. If you see the date, it was\n     \
+             not blocked. If you see only the text, the agent did not run it: ask again."
+        );
     } else {
         println!(
-            "     It is harmless and should run, but be recorded as flagged by rule sql.drop."
+            "     It is harmless, and should run and be recorded as flagged by rule sql.drop.\n     \
+             If you do not see the date, the agent did not run it: ask again."
         );
     }
     if !a.no_log
@@ -468,6 +470,13 @@ fn next_steps(a: &SetupArgs, changes: &[Change], scope: Option<Scope>, enforce: 
         println!("     Local log: {}", p.join("audit.jsonl").display());
     }
     println!("  3. `cygularity status` shows which agents have the hook here.");
+    if changes.iter().any(|c| c.agent == Agent::Codex) {
+        println!(
+            "\nCODEX IS NOT PROTECTED YET. It skips this hook until you trust it: open Codex in a\n\
+             terminal and, at \"Hooks need review\" (or with /hooks), trust the cygularity hook.\n\
+             Codex asks again whenever the hook changes, and skips it until you answer."
+        );
+    }
     if scope == Some(Scope::Team) {
         println!(
             "\nBefore you commit: teammates need cygularity {} or later. An older version\n\
@@ -508,6 +517,9 @@ pub fn print_status() {
                 "mode as above"
             };
             println!("  {:<12} {} ({mode})", agent.name(), p.display());
+        }
+        if agent == Agent::Codex && !hooks.is_empty() {
+            println!("  {:<12} runs only if trusted: check /hooks in Codex", "");
         }
         if hooks.len() > 1 {
             println!(
