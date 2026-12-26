@@ -2,7 +2,7 @@
 
 The open-source data plane of **Cygularity**, the AI Action Firewall. It runs on your laptop or in your VPC and checks what AI agents try to do (MCP tool calls, shell commands, agent hooks) against security policy in well under a millisecond.
 
-**Privacy:** raw prompts, query results, secrets and code never leave your machine. The only thing ever recorded or (in a later release) sent to the cloud is a sanitized event: a structural summary such as `DELETE users` or `curl | bash`, plus a workspace-salted SHA-256 hash of the full target.
+**Privacy:** raw prompts, query results, secrets and code are never sent to Cygularity. The proxy records only a sanitized event: a structural summary such as `DELETE users` or `curl | bash`, a workspace-salted SHA-256 hash of the full target, the user and agent names, the action, the matching rule and the result. Events go to the cloud only if you set an API key.
 
 ## Install
 
@@ -17,7 +17,7 @@ Prebuilt archives and `SHA256SUMS` for every platform are attached to each [GitH
 **Docker.** The image is distroless and runs as a non-root user. You can run it directly (`docker run --rm -i cygularity/proxy --mode enforce hook`), or copy the binary into your own image so it can wrap MCP servers that live there:
 
 ```dockerfile
-COPY --from=cygularity/proxy:0.1 /usr/local/bin/cygularity /usr/local/bin/cygularity
+COPY --from=cygularity/proxy:0.3 /usr/local/bin/cygularity /usr/local/bin/cygularity
 ```
 
 ## Set up your agent
@@ -36,6 +36,8 @@ It asks which agents to check, where, and whether to block or only record. Then 
 | Any other agent | Only what runs through `cygularity exec` or `http` | Local servers, through `cygularity mcp` | Wrappers |
 
 **Beta** means built to the agent's documented hook format, but not yet confirmed by a real block inside the agent.
+
+**Windows:** the automated tests, including setup, pass on Windows, but blocking inside an agent has so far been confirmed only on macOS. Run the test in step 2 before you rely on it.
 
 **Then:**
 
